@@ -39,8 +39,8 @@ pub struct ServeOptions {
     /// An endpoint that is there, of the server's key, in place of one bound here: a test's,
     /// on a link of its own. `koh serve` gives none.
     pub endpoint: Option<iroh::Endpoint>,
-    /// This binary, where the process that serves is another: a test's. It is run as fux, as a
-    /// session's holder and as its viewer. `koh serve` gives none.
+    /// This binary, where the process that serves is another: a test's. It is run as fux and as a
+    /// session's holder. `koh serve` gives none.
     pub session_exe: Option<PathBuf>,
     pub quiet: bool,
     /// Most connections held at once, each counted from when the server takes it up, before it
@@ -435,11 +435,15 @@ async fn handle_exec(
         })?;
     let pgid = child.id();
 
-    let stdin = child.stdin.take();
-    let input = async move {
-        if let Some(mut pipe) = stdin {
-            let _ = tokio::io::copy(&mut recv, &mut pipe).await;
+    let mut stdin = child.stdin.take();
+    let input = async {
+        if let Some(pipe) = &mut stdin
+            && let Err(e) = tokio::io::copy(&mut recv, pipe).await
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return;
         }
+        stdin = None;
         drop(recv);
         std::future::pending::<()>().await
     };

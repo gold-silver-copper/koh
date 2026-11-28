@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use iroh::{EndpointId, RelayUrl, SecretKey};
 
-use crate::{Exit, KohError, Result, atomic_write, is_safe_name};
+use crate::{Exit, KohError, Result, is_safe_name};
 
 const KEY_LEN: usize = 32;
 
@@ -36,16 +36,10 @@ pub enum Route {
 }
 
 #[derive(Clone, Debug)]
-pub struct ServerEntry {
+pub struct PeerEntry {
     pub name: String,
     pub id: EndpointId,
     pub route: Option<Route>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ClientEntry {
-    pub name: String,
-    pub id: EndpointId,
 }
 
 /// Default config directory (`$KOH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/koh`, else `$HOME/.config/koh`).
@@ -229,7 +223,7 @@ fn read_list(key_file: Option<&Path>, name: &str) -> Result<String> {
 }
 
 /// Loads saved `servers` list beside `client.key`.
-pub fn load_servers(key_file: Option<&Path>) -> Result<Vec<ServerEntry>> {
+pub fn load_servers(key_file: Option<&Path>) -> Result<Vec<PeerEntry>> {
     let text = read_list(key_file, "servers")?;
     let mut out = Vec::new();
     for line in text.lines() {
@@ -249,7 +243,7 @@ pub fn load_servers(key_file: Option<&Path>) -> Result<Vec<ServerEntry>> {
             Some(("relay", url)) => url.parse().ok().map(Route::Relay),
             _ => None,
         });
-        out.push(ServerEntry {
+        out.push(PeerEntry {
             name: name.to_string(),
             id,
             route,
@@ -258,31 +252,12 @@ pub fn load_servers(key_file: Option<&Path>) -> Result<Vec<ServerEntry>> {
     Ok(out)
 }
 
-pub fn save_servers(key_file: Option<&Path>, entries: &[ServerEntry]) -> Result<()> {
-    let dir = config_dir(key_file)?;
-    ensure_private_dir(&dir)?;
-    let mut text = String::new();
-    for e in entries {
-        text.push_str(&e.name);
-        text.push(' ');
-        text.push_str(&e.id.to_string());
-        match &e.route {
-            Some(Route::Direct(addr)) => text.push_str(&format!(" direct={addr}")),
-            Some(Route::Relay(url)) => text.push_str(&format!(" relay={url}")),
-            None => {}
-        }
-        text.push('\n');
-    }
-    atomic_write(&dir.join("servers"), text.as_bytes())
-        .map_err(|e| KohError::failed(format!("write servers: {e}")))
-}
-
 /// Loads allowed `clients` list beside `server.key`, calling `on_skipped(line_number, line)` for
 /// every non-blank, non-comment line that could not be parsed.
 pub fn load_clients(
     key_file: Option<&Path>,
     mut on_skipped: impl FnMut(usize, &str),
-) -> Result<Vec<ClientEntry>> {
+) -> Result<Vec<PeerEntry>> {
     let text = read_list(key_file, "clients")?;
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -297,15 +272,16 @@ pub fn load_clients(
             on_skipped(i + 1, line);
             continue;
         };
-        out.push(ClientEntry {
+        out.push(PeerEntry {
             name: name.to_string(),
             id,
+            route: None,
         });
     }
     Ok(out)
 }
 
-pub fn save_clients(key_file: Option<&Path>, entries: &[ClientEntry]) -> Result<()> {
+pub fn save_peers(key_file: Option<&Path>, file: &str, entries: &[PeerEntry]) -> Result<()> {
     let dir = config_dir(key_file)?;
     ensure_private_dir(&dir)?;
     let mut text = String::new();
@@ -313,10 +289,15 @@ pub fn save_clients(key_file: Option<&Path>, entries: &[ClientEntry]) -> Result<
         text.push_str(&e.name);
         text.push(' ');
         text.push_str(&e.id.to_string());
+        match &e.route {
+            Some(Route::Direct(addr)) => text.push_str(&format!(" direct={addr}")),
+            Some(Route::Relay(url)) => text.push_str(&format!(" relay={url}")),
+            None => {}
+        }
         text.push('\n');
     }
-    atomic_write(&dir.join("clients"), text.as_bytes())
-        .map_err(|e| KohError::failed(format!("write clients: {e}")))
+    fux::replace(dir.join(file), text.as_bytes())
+        .map_err(|e| KohError::failed(format!("write {file}: {e}")))
 }
 
 /// Resolves a server target (`<saved-name>` or raw `<endpoint-id>`) and merges CLI route overrides.

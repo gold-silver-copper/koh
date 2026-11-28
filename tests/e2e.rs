@@ -964,7 +964,7 @@ fn viewer_reconnects_after_serve_restarts_and_a_killed_server_leaves_no_viewer()
     let mut host = Host::start("view-restart", &[]);
     let mut tty = host.attach(&["--session", "s"], &[]);
     let pane = host.pane("s");
-    tty.until("the session is shown", |_| viewers(&host).len() == 1);
+    tty.until("the session is shown", |_| attached_in(&host) == ["s"]);
     let holder = holder_of(&pane);
     // Stopped as Ctrl-C does, and as a service is told to end (`systemctl restart`): its
     // clients hear of it at once, and not after the eight seconds of silence that end a link
@@ -987,34 +987,19 @@ fn viewer_reconnects_after_serve_restarts_and_a_killed_server_leaves_no_viewer()
         });
     }
     assert_eq!(holder_of(&pane), holder);
-    // Killed outright, its viewer killed with it (the server is stopped first: it removes the
-    // folder of a viewer it sees end): the server that starts next removes what that viewer
-    // left, and the client is shown the session again.
-    let viewer = viewers(&host)[0].trim_start_matches(".view.").to_string();
+    // Killed outright: the viewer ran inside `koh serve` (no `.view.PID` folder or child
+    // process is left behind), and the client is shown the session again when a new server
+    // starts.
     let server = host.served.as_ref().unwrap().server.id().to_string();
-    signal(&server, "-STOP");
-    until("the server is stopped", || {
-        ps(&server, "stat=").starts_with('T')
-    });
-    signal(&viewer, "-KILL");
     signal(&server, "-KILL");
     let drawn = tty.drawn.len();
     tty.until("link down", |tty| tty.drew(drawn, b"no link"));
-    assert_eq!(viewers(&host).len(), 1);
     host.served = None;
     host.serve();
     tty.types(b"echo again-''42\n");
     tty.until("the session is shown again", |tty| {
         tty.drew(drawn, b"again-42")
     });
-    assert!(viewers(&host).len() == 1 && !viewers(&host).contains(&format!(".view.{viewer}")));
-    // Killed outright, the server leaves a viewer that reads the end of its terminal and goes.
-    let viewer = viewers(&host)[0].trim_start_matches(".view.").to_string();
-    signal(
-        &host.served.as_ref().unwrap().server.id().to_string(),
-        "-KILL",
-    );
-    until("the viewer has gone by itself", || !pid_running(&viewer));
 }
 
 #[test]
@@ -1038,7 +1023,6 @@ fn one_session_draws_to_two_terminals_and_survives_hangup() {
     // the session's end.
     drop(a.master.take());
     assert_eq!(a.ends(), Some(0));
-    until("its viewer is gone", || viewers(&host).len() == 1);
     b.types(b"echo still-''here\n");
     until("the second terminal goes on", || shows("still-here"));
     b.types(b"exit 9\n");
@@ -1083,11 +1067,14 @@ async fn drawn(from: &mut RecvStream) -> Option<i32> {
     }
 }
 
-/// The viewers of a server's sessions that run now: the folders they have in koh's fux session.
-fn viewers(host: &Host) -> Vec<String> {
-    let all = names_in(host.sessions.parent().unwrap());
-    let viewers = all.into_iter().filter(|name| name.starts_with(".view."));
-    viewers.collect()
+/// The names of the server's sessions that have an attached client stream now.
+fn attached_in(host: &Host) -> Vec<String> {
+    host.asked("sessions", &[])
+        .1
+        .lines()
+        .filter(|l| l.contains("\tattached\t"))
+        .filter_map(|l| l.split('\t').next().map(String::from))
+        .collect()
 }
 
 /// A program for a session that takes what is typed as it is typed, into the file `out`: it
@@ -1198,10 +1185,7 @@ async fn a_session_is_a_pane_kept_by_koh_hold_and_shown_by_a_viewer_on_the_serve
     assert_eq!(words(&holder), [env!("CARGO_BIN_EXE_koh"), "hold"]);
     assert_ne!(ps(&holder, "ppid="), server.to_string());
     assert!(fs::File::open(&pane).unwrap().try_lock_shared().is_err());
-    until("the viewer is there", || viewers(&host).len() == 1);
-    let viewer = viewers(&host)[0].trim_start_matches(".view.").to_string();
-    assert_eq!(words(&viewer), [env!("CARGO_BIN_EXE_koh"), "view-session"]);
-    assert_eq!(ps(&viewer, "ppid="), server.to_string());
+    assert_eq!(attached_in(&host), [attached.name]);
     client.close().await;
 }
 
@@ -1264,24 +1248,12 @@ async fn an_attach_ends_with_its_stream_and_its_viewer_is_gone_before_its_folder
             _ => break,
         }
     }
-    assert_eq!(viewers(&host).len(), 1);
+    assert_eq!(attached_in(&host), [attached.name.as_str()]);
     from.stop(0u32.into()).unwrap();
-    until("the viewer of a stream that was stopped is gone", || {
-        viewers(&host).is_empty()
+    until("the attach of a stream that was stopped is gone", || {
+        attached_in(&host).is_empty()
     });
-    // A viewer that does not leave in its second (stopped, here) is killed and waited for
-    // before its folder goes: when the folder is gone, so is the process.
     client.close().await;
-    let mut tty = host.attach(&["--session", "z"], &[]);
-    tty.until("the viewer is there", |_| viewers(&host).len() == 1);
-    let viewer = viewers(&host)[0].trim_start_matches(".view.").to_string();
-    signal(&viewer, "-STOP");
-    tty.types(b"\x1d.");
-    assert_eq!(tty.ends(), Some(0));
-    until("the stopped viewer's folder is gone", || {
-        viewers(&host).is_empty()
-    });
-    assert_eq!(ps(&viewer, "stat="), "", "the viewer outlived its folder");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1294,10 +1266,6 @@ async fn a_new_attach_ends_the_clients_older_stream_first_and_is_to_the_run_it_n
         .unwrap();
     let pane = host.pane(&attached.name);
     until("the program is ready", || screen(&pane).contains("READY"));
-    until("the older stream's viewer is there", || {
-        viewers(&host).len() == 1
-    });
-    let viewer = viewers(&host);
     let typed = |keys: &[u8]| ViewInput::Bytes(keys.to_vec());
     send_msg(&mut older, &typed(b"aaaa"), VIEW_FRAME)
         .await
@@ -1313,11 +1281,6 @@ async fn a_new_attach_ends_the_clients_older_stream_first_and_is_to_the_run_it_n
         ..asks(Some(&attached.name), &[])
     };
     let (mut newer, _from, _) = attach(&client, again.clone()).await.unwrap();
-    assert!(
-        viewers(&host).iter().all(|now| !viewer.contains(now)),
-        "{:?}",
-        viewers(&host)
-    );
     assert_eq!(drawn(&mut old).await, None);
     send_msg(&mut newer, &typed(b"bbbb"), VIEW_FRAME)
         .await
@@ -1426,7 +1389,7 @@ async fn a_client_that_says_what_no_client_says_is_refused_or_loses_its_stream()
     send_msg(&mut send, &long, MAX_CHUNK).await.unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(20), drawn(&mut from)).await;
     assert_eq!(ended.expect("the stream lived on"), None);
-    until("its viewer is gone", || viewers(&host).is_empty());
+    until("its attach is gone", || attached_in(&host).is_empty());
     client.close().await;
 }
 
@@ -1450,7 +1413,6 @@ fn the_exit_code_is_the_programs_and_not_zero_without_one() {
         assert_eq!(tty.ends(), Some(code), "{script}");
         assert_eq!(host.attach(&["--session", name], &[]).ends(), Some(code));
     }
-    assert_eq!(viewers(&host), [""; 0]);
 }
 
 #[test]
@@ -1494,7 +1456,7 @@ fn koh_connect_asks_its_terminal_what_it_is_like_and_puts_it_back_however_it_end
     }
     // The session's program was typed nothing, by any of the three, and no viewer is left.
     assert_eq!(screen(&host.pane("s")).trim(), "MODES-ON");
-    until("the viewers are gone", || viewers(&host).is_empty());
+    until("the attaches are gone", || attached_in(&host).is_empty());
 }
 
 #[test]
@@ -1652,7 +1614,7 @@ fn what_was_typed_before_the_key_that_leaves_is_typed() {
     until("the program has read all that was typed", || {
         fs::read(&out).unwrap_or_default() == typed
     });
-    until("the viewer is gone", || viewers(&host).is_empty());
+    until("the attach is gone", || attached_in(&host).is_empty());
 }
 
 // (Linux only: on macOS CI the terminal went on taking and this never came to hold what is unread.)
@@ -3654,4 +3616,88 @@ fn job_logs_follow_ends_when_leftover_child_keeps_writing() {
     let st = wait_child(&mut follow, 20, "logs -f with noisy leftover child");
     assert!(!out.join().unwrap().is_empty());
     assert_eq!(st.code(), Some(3));
+}
+
+#[tokio::test]
+async fn exec_stdin_reset_hangs_up_remote_command_without_false_eof() {
+    let door = Door::open("exec-stdin-reset", ServeOptions::default()).await;
+    let client = door.client().await;
+    let marker = door.tmp.0.join("completed_after_eof");
+    // (Deaf to the hangup, so only the kill after it ends `cat`: a stdin closed before that is
+    // an end of input it takes, and the marker is made.)
+    let script = format!("trap '' HUP; cat > /dev/null; : > '{}'", marker.display());
+    let argv = ["/bin/sh", "-c", &script].map(String::from).to_vec();
+    let (mut send, mut recv) = client
+        .request(&Request::Exec { argv, cwd: None })
+        .await
+        .unwrap();
+    send.write_all(b"partial input").await.unwrap();
+    // Simulate a truncated stdin stream (link reset mid-transfer, not clean FIN): the remote
+    // command must be hung up instead of receiving a clean EOF and running `&& : > marker`.
+    send.reset(0u32.into()).unwrap();
+    // (The stream ends once the command has been hung up, killed and reaped.)
+    loop {
+        let msg = koh::proto::recv_msg_opt::<koh::proto::ExecServerMsg>(&mut recv, MAX_CHUNK).await;
+        match msg {
+            Ok(Some(koh::proto::ExecServerMsg::Exit(code))) => {
+                panic!("a reset stdin let the command exit {code}")
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(
+        !marker.exists(),
+        "remote command saw clean EOF on reset stdin"
+    );
+    client.close().await;
+    door.shut().await;
+}
+
+#[test]
+fn output_last_and_wait_preserve_trailing_blank_lines() {
+    let host = Host::start("trailing-blanks", &[]);
+    let trailing = r"printf '\033[H\033[2J'; m C; printf 'A\r\n\r\n\r\n'; m 'D;0'";
+    let steps = [trailing];
+    let pane = host.session("tb", &marks_by_steps(&steps), "$");
+    let (_, help, _) = koh(&host.tmp.0, &["help-agents"]);
+    let script = host.tmp.0.join("sessions.sh");
+    fs::write(&script, &help[help.find("#!/bin/sh").unwrap()..]).unwrap();
+    stepped(&pane, 1);
+    until("the marked command ended", || {
+        host.asked("sessions", &[]).1.contains("\texit=0\t")
+    });
+    let (_, out_last, err) = host.asked("output", &["--session", "tb", "--last"]);
+    assert_eq!(out_last, "A\n\n\n", "{err}");
+    let recipe_last = Command::new("sh")
+        .arg(&script)
+        .args(["last", pane.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&recipe_last.stdout), "A\n\n\n");
+}
+
+#[test]
+fn serve_refuses_shared_default_state_dir_in_tmpdir() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = TempDir::new("shared-state");
+    let key = new_key(&tmp, "client.key");
+    let mine = fs::metadata(&tmp.0).unwrap().uid();
+    let precreated = tmp.0.join(format!("koh-{mine}"));
+    fs::create_dir_all(&precreated).unwrap();
+    fs::set_permissions(&precreated, fs::Permissions::from_mode(0o777)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_koh"))
+        .args(["serve", "--direct", "127.0.0.1:0", "--no-relay", "--allow"])
+        .arg(key.public().to_string())
+        .env("KOH_CONFIG_DIR", tmp.0.join("served_cfg"))
+        .env("TMPDIR", &tmp.0)
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(Exit::REFUSED.0)),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

@@ -215,9 +215,6 @@ koh adds nothing to stop these. What happens instead is said.
 - On Linux, restart `koh serve` after you replace the `koh` binary. Until then no new session
   or job starts: koh runs itself by its own path, which is gone, and says "cannot run PATH
   (deleted): No such file or directory". Sessions and jobs that run go on.
-- If `koh serve` was killed outright, start it again before you count what is left: a viewer
-  reads the end of its terminal and leaves by itself, and the folder of one that was killed
-  too (`STATE/fux/.view.PID`) is removed when `koh serve` starts.
 - Under systemd, give `koh serve`'s unit `KillMode=process` and the user
   `loginctl enable-linger`: else stopping the service, or logging out, kills every session and
   job ("`koh serve` under systemd", below, has a unit to copy).

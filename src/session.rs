@@ -1,17 +1,16 @@
 //! The server's side of a session. A session is a fux pane in a fux session of koh's own
 //! (`STATE/fux/koh-sessions/NAME`), kept by fux's holder, which is this binary run as
 //! `koh hold`: no child of `koh serve`, and alive without it. Here one is found or started,
-//! known by its run (fux's `run` file), and shown to each attached client by a viewer of its
-//! own: this binary again, run on a pty of the client's size (`koh view-session`, which is
-//! `fux::view_pane`). What the viewer draws is sent as it comes and what the client types is
-//! written to it; nothing of the session's folder leaves the server. `koh serve` keeps no
-//! table of sessions: the folders are the sessions. It keeps which stream each attached
-//! client has on a run.
+//! known by its run (fux's `run` file), and shown to each attached client by fux's one-pane
+//! viewer (`fux::view_pane_on`) in this process. What the viewer draws is sent as it comes and
+//! what the client types is written to it; nothing of the session's folder leaves the server.
+//! `koh serve` keeps no table of sessions: the folders are the sessions. It keeps which stream
+//! each attached client has on a run.
 
 use std::collections::HashMap;
-use std::fs::{self, DirBuilder, TryLockError};
-use std::os::fd::AsFd as _;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::fs::{self, DirBuilder, File, TryLockError};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +19,7 @@ use std::time::{Duration, SystemTime};
 
 use fux::run_of;
 use iroh::endpoint::{RecvStream, SendStream};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::unix::pipe;
 use tokio::sync::watch;
 use tokio::time::Instant as Timer;
@@ -28,7 +27,7 @@ use tokio::time::Instant as Timer;
 use crate::pane::{self, Marks};
 use crate::proto::{
     Attach, Attached, MAX_CTRL, Reply, SessionInfo, VIEW_FRAME, ViewInput, ViewOutput, WaitResult,
-    recv_msg, send_msg, send_pieces, session_name,
+    recv_msg_opt, send_msg, send_pieces, session_name,
 };
 use crate::{Aside, Exit, KohError, Result, after};
 
@@ -46,7 +45,7 @@ pub struct Sessions {
     /// Most folders kept there at once.
     max: usize,
     shell: String,
-    /// This binary, which is fux, the holder and the viewer too.
+    /// This binary, which is fux and the holder too.
     exe: PathBuf,
     /// One at a time finds or starts a session: the folders are counted under this.
     starting: tokio::sync::Mutex<()>,
@@ -81,15 +80,31 @@ pub(crate) fn ended(dir: &Path, run: Run) -> Option<std::result::Result<String, 
     (!(alive && matches!(state.as_str(), "running" | "hungup"))).then_some(Ok(state))
 }
 
-/// Creates and canonicalizes `STATE/fux/<name>` with mode `0700`.
+/// Creates and canonicalizes `STATE/fux/<name>` with mode `0700`, refusing a `STATE`
+/// (such as `/tmp/koh-UID` when `XDG_RUNTIME_DIR` is unset) that is another user's, or
+/// writable by group or others. (A link is followed: what it leads to is what is checked.)
 pub(crate) fn workspace_dir(state: &Path, name: &str) -> Result<PathBuf> {
-    let dir = state.join("fux").join(name);
-    DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&dir)
-        .and_then(|()| fs::canonicalize(&dir))
-        .map_err(|e| KohError::failed(format!("{}: {e}", dir.display())))
+    let fux_dir = state.join("fux");
+    let dir = fux_dir.join(name);
+    let mine = fuxix::uid();
+    for d in [state, &fux_dir, &dir] {
+        if fs::metadata(d).is_err() {
+            DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(d)
+                .map_err(|e| KohError::failed(format!("{}: {e}", d.display())))?;
+        }
+        let meta =
+            fs::metadata(d).map_err(|e| KohError::failed(format!("{}: {e}", d.display())))?;
+        if !meta.is_dir() || meta.uid() != mine || meta.permissions().mode() & 0o022 != 0 {
+            return Err(KohError::refused(format!(
+                "{} must be a private directory (0700) owned by uid {mine}",
+                d.display()
+            )));
+        }
+    }
+    fs::canonicalize(&dir).map_err(|e| KohError::failed(format!("{}: {e}", dir.display())))
 }
 
 /// Looks up a valid pane-named folder and its `run` under `root`.
@@ -208,18 +223,9 @@ pub(crate) async fn pooled<T: Send + 'static>(
 impl Sessions {
     /// The sessions kept beneath the state directory `state`, `max` of them at most, each a new
     /// one running `shell` unless its client names a program. `exe` is this binary where the
-    /// process is another (a test's): it is run as fux, as a holder and as a viewer.
+    /// process is another (a test's): it is run as fux and as a holder.
     pub fn new(state: &Path, max: usize, shell: String, exe: PathBuf) -> Result<Self> {
         let dir = workspace_dir(state, "koh-sessions")?;
-        // A viewer's folder that no viewer reads the FIFO of was left by one that was killed
-        // (with its `koh serve`, as a rule): it goes. A viewer that lives keeps its own.
-        let session = dir.parent().unwrap_or(&dir);
-        for left in fs::read_dir(session).into_iter().flatten().flatten() {
-            let viewer = left.file_name().to_string_lossy().starts_with(".view.");
-            if viewer && fuxix::open_fifo(left.path().join("ctl")).is_err() {
-                let _ = fs::remove_dir_all(left.path());
-            }
-        }
         Ok(Self {
             exe,
             dir,
@@ -446,7 +452,7 @@ impl Sessions {
                 "a session's name is letters, digits, '.', '_' and '-', at most 64, not starting with a dot, and none of fux's own: -, colours, keyboard, layout",
             ));
         }
-        // (`TERM` is for the viewer's environment, and the colours are lines of fux's `colours`
+        // (`TERM` is only checked, as koh/21 has it; the colours are lines of fux's `colours`
         // file: the three a client asks its terminal for, and nothing else.)
         let colour = |line: &str| {
             let hex = |hex: &str| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit());
@@ -486,47 +492,35 @@ impl Sessions {
             let _ = older.send(true);
             older.closed().await;
         }
-        // The viewer: this binary on a pty of the client's size, with the client's `TERM`, told
-        // the keyboard's flags its terminal takes. It has no keys: every key that reaches it
-        // is the session's (koh's own key is the client's). It leads a session of its own, and the pty
-        // is not its controlling terminal: when the pty's other end closes it is not hung up
-        // but reads the end, and leaves as a viewer leaves (a key that is down is let go in
-        // the session, its folder goes).
-        let (master, slave) = fuxix::pty(asked.size.tty()).map_err(io_error)?;
-        // (The pty's end here is read and written as it is ready, as a pipe's is: tokio's two
-        // ends of one take any descriptor that does not wait.)
-        let reads = master
-            .try_clone()
-            .and_then(pipe::Receiver::from_file_unchecked);
-        let writes = master
-            .try_clone()
-            .and_then(pipe::Sender::from_file_unchecked);
-        let (mut reads, mut writes) = (reads.map_err(io_error)?, writes.map_err(io_error)?);
-        let end = || slave.try_clone().map(Stdio::from).map_err(io_error);
-        let mut viewer = std::process::Command::new(&self.exe);
-        viewer
-            .arg("view-session")
-            .arg(&dir)
-            .arg(asked.keyboard.to_string())
-            .stdin(end()?)
-            .stdout(end()?)
-            .stderr(end()?);
-        if !asked.term.is_empty() {
-            viewer.env("TERM", &asked.term);
-        }
-        fuxix::new_session(&mut viewer, false);
-        // (Its folder in the session, which a viewer that is killed does not remove: named
-        // before the viewer, so that whatever ends this, the viewer goes first and its folder
-        // after it.)
-        let _folder;
-        let mut viewer = tokio::process::Command::from(viewer)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| KohError::failed(format!("cannot run {}: {e}", self.exe.display())))?;
-        // (The viewer's end of the pty is kept open here too, to see what the viewer has not
-        // read of it. So the pty does not say when the viewer has left: the viewer does.)
-        let session = self.dir.parent().zip(viewer.id());
-        _folder = session.map(|(session, id)| Folder(session.join(format!(".view.{id}"))));
+        // The viewer: fux's one-pane viewer in this process over pipes, told the client's size
+        // and the keyboard's flags its terminal takes. It has no keys and makes no `.view.PID`
+        // folder: every key that reaches it is the session's (koh's own key is the client's).
+        let (in_read, in_write) = std::io::pipe().map_err(io_error)?;
+        let (ctl_read, ctl_write) = std::io::pipe().map_err(io_error)?;
+        let mut writes = pipe::Sender::from_owned_fd(OwnedFd::from(in_write)).map_err(io_error)?;
+        let mut ctl = pipe::Sender::from_owned_fd(OwnedFd::from(ctl_write)).map_err(io_error)?;
+        let (frames_tx, mut frames_rx) = tokio::sync::mpsc::channel(1);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let pane_dir = dir.clone();
+        let size = asked.size.tty();
+        let keyboard = asked.keyboard;
+        std::thread::Builder::new()
+            .name("koh-view".into())
+            .spawn(move || {
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fux::view_pane_on(
+                        pane_dir,
+                        run,
+                        size,
+                        keyboard,
+                        File::from(OwnedFd::from(in_read)),
+                        File::from(OwnedFd::from(ctl_read)),
+                        Box::new(FrameSink(frames_tx)),
+                    )
+                }));
+                let _ = done_tx.send(matches!(ran, Ok(Ok(()))));
+            })
+            .map_err(io_error)?;
         let name = dir.file_name().unwrap_or_default().to_string_lossy();
         send_msg(send, &Reply::Ok, MAX_CTRL).await?;
         let attached = Attached {
@@ -539,42 +533,40 @@ impl Sessions {
         // held behind a screen's piece, nor a screen behind a paste.
         let unread = send.stopped();
         let drawn = async {
-            let mut piece = vec![0; 8 << 10];
-            loop {
-                // (Once the viewer has left, what it drew last is all there to be read.)
-                let read = tokio::select! {
-                    biased;
-                    read = reads.read(&mut piece) => read,
-                    _ = viewer.wait() => reads.try_read(&mut piece),
-                };
-                let Ok(n @ 1..) = read else {
-                    break;
-                };
-                let bytes = piece.get(..n).unwrap_or_default().to_vec();
+            while let Some(bytes) = frames_rx.recv().await {
                 send_msg(send, &ViewOutput::Bytes(bytes), VIEW_FRAME).await?;
             }
             Ok::<_, KohError>(())
         };
         let typed = async {
             loop {
-                let taken = match recv_msg(&mut recv, VIEW_FRAME).await {
-                    Ok(ViewInput::Bytes(bytes)) => writes.write_all(&bytes).await,
-                    Ok(ViewInput::Resize(size)) => fuxix::set_winsize(&master, size.tty()),
-                    // The stream's end; or a message no client of this sends.
-                    Err(_) => break,
+                let taken = match recv_msg_opt(&mut recv, VIEW_FRAME).await {
+                    Ok(Some(ViewInput::Bytes(bytes))) => writes.write_all(&bytes).await,
+                    Ok(Some(ViewInput::Resize(size))) => {
+                        let size = size.tty();
+                        let line = format!(
+                            "size {} {} {} {}\n",
+                            size.cols, size.rows, size.xpixel, size.ypixel
+                        );
+                        ctl.write_all(line.as_bytes()).await
+                    }
+                    Ok(None) => return true,
+                    Err(_) => return false,
                 };
                 if taken.is_err() {
-                    break;
+                    return false;
                 }
             }
         };
+        let mut drain = false;
         let left = tokio::select! {
             biased;
             drawn = drawn => drawn.is_ok(),
             // (All the client typed is typed: this side of the stream ends with it, which a
             // client that leaves waits for before it lets its connection go.)
-            () = typed => {
+            clean = typed => {
                 let _ = send.finish();
+                drain = clean;
                 false
             }
             // A newer attach of this client to the run: this one writes no more.
@@ -582,36 +574,35 @@ impl Sessions {
             // A client that reads its stream no further: nothing is drawn for it.
             _ = unread => false,
         };
-        // What was typed is the viewer's to read before its terminal goes: a pty that is closed
-        // drops what its other end has not read, and a client that leaves has typed what it
-        // typed. A second for it: a viewer that reads nothing holds nothing up for longer.
-        // (While the viewer lives: one that has left reads no more.)
-        let unread = || fuxix::wait([(Some(slave.as_fd()), fuxix::POLLIN)], 0);
-        let read = async {
-            while matches!(viewer.try_wait(), Ok(None)) && unread().is_ok_and(|[typed]| typed != 0)
-            {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+        drop(writes);
+        if drain {
+            // What was typed is the viewer's to pass on to the session before it leaves:
+            // closing `writes` ends `input`, and `view_pane_on` drains it and leaves on its
+            // own, while anything it draws meanwhile is discarded so its writer never stalls.
+            // A deaf pane gets a second before `quit` ends the viewer anyway, and a newer
+            // attach of this client none.
+            let drained = async { while frames_rx.recv().await.is_some() {} };
+            let drained = tokio::select! {
+                drained = tokio::time::timeout(Duration::from_secs(1), drained) => drained.is_ok(),
+                _ = stopped.changed() => false,
+            };
+            if !drained {
+                let _ = ctl.write_all(b"quit\n").await;
             }
-        };
-        let _ = tokio::time::timeout(Duration::from_secs(1), read).await;
-        // The viewer leaves by itself: its pane ended and it drew the last screen, its user
-        // left it, or its terminal is gone now. One that has not in a second is killed, and
-        // waited for: it is gone when this is over.
-        drop((master, reads, writes, slave));
-        let gone = tokio::time::timeout(Duration::from_secs(1), viewer.wait()).await;
-        if gone.is_err() {
-            let _ = viewer.kill().await;
+        } else if !left {
+            let _ = ctl.write_all(b"quit\n").await;
         }
+        drop(frames_rx);
+        let ok = done_rx.await.unwrap_or(false);
+        drop(ctl);
         // The last word, where the viewer left of itself: how the session ended, or 0 if it
         // runs on and the viewer was told to leave. (One that failed says nothing: the client
         // comes again.)
-        if let (true, Ok(Ok(status))) = (left, gone) {
+        if left && ok {
             let code = ended(&dir, run)
                 .map(|r| r.ok().and_then(|s| pane::code(&s)).unwrap_or(1))
-                .or(status.success().then_some(0));
-            if let Some(code) = code {
-                send_msg(send, &ViewOutput::Exit(code), VIEW_FRAME).await?;
-            }
+                .unwrap_or(0);
+            send_msg(send, &ViewOutput::Exit(code), VIEW_FRAME).await?;
         }
         Ok(())
     }
@@ -686,15 +677,26 @@ pub(crate) async fn start(
 }
 
 fn io_error(e: std::io::Error) -> KohError {
-    KohError::failed(format!("a viewer's terminal: {e}"))
+    KohError::failed(format!("a viewer's pipe: {e}"))
 }
 
-/// A viewer's folder in the session, removed with the attach: a viewer that left removed it.
-struct Folder(PathBuf);
+/// Sends what `fux::view_pane_on` draws into a bounded channel of 1: while the QUIC stream
+/// sends one piece, the viewer's writer blocks here and `View` coalesces intervening updates
+/// into the next frame.
+struct FrameSink(tokio::sync::mpsc::Sender<Vec<u8>>);
 
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+impl std::io::Write for FrameSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        for piece in buf.chunks(VIEW_FRAME / 2) {
+            self.0
+                .blocking_send(piece.to_vec())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -868,20 +870,22 @@ mod tests {
     }
 
     #[test]
-    fn a_server_that_starts_removes_the_folders_of_viewers_that_are_gone() {
-        let tmp = scratch("sweep");
-        let session = tmp.join("fux");
-        let (dead, living) = (session.join(".view.11"), session.join(".view.12"));
-        for viewer in [&dead, &living] {
-            fs::create_dir_all(viewer.join("3")).unwrap();
-        }
-        // A viewer that lives reads its FIFO; one that was killed left the folder and the FIFO.
-        drop(fuxix::fifo(dead.join("ctl")).unwrap());
-        let _reads = fuxix::fifo(living.join("ctl")).unwrap();
-        fs::create_dir_all(session.join("koh-sessions/kept")).unwrap();
-        Sessions::new(&tmp, 2, "sh".into(), PathBuf::new()).unwrap();
-        assert!(!dead.exists() && living.join("3").is_dir());
-        assert!(session.join("koh-sessions/kept").is_dir());
+    fn workspace_dir_refuses_a_shared_state_directory_and_follows_a_link() {
+        let tmp = scratch("state-dir");
+        let real = tmp.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = tmp.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(workspace_dir(&link, "koh-sessions").is_ok());
+        assert!(real.join("fux/koh-sessions").is_dir());
+        let shared = tmp.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            workspace_dir(&shared, "koh-sessions").unwrap_err().code,
+            Exit::REFUSED
+        );
         let _ = fs::remove_dir_all(tmp);
     }
 }

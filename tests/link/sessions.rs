@@ -171,14 +171,24 @@ async fn kohs_key_leaves_a_session_whose_program_reads_nothing_of_what_was_paste
     // What the session had taken by then is the paste's start, in its order; a client that
     // comes then and pastes more, into a program that reads, has it typed whole after it.
     fs::write(rig.file("out.go"), "").unwrap();
-    let gone = || {
-        // (A viewer's folder is beside the sessions', in koh's fux session.)
-        let mut left = fs::read_dir(rig.sessions.parent().unwrap())
-            .unwrap()
-            .flatten();
-        left.all(|f| !f.file_name().to_string_lossy().starts_with(".view."))
-    };
-    rig::until("the viewer that was left is gone", secs(20), gone);
+    let (probe, _) = rig.dialled("b").await;
+    let deadline = std::time::Instant::now() + secs(20);
+    loop {
+        let list = probe.sessions().await.unwrap();
+        if list.iter().all(|s| !s.attached) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the attach that was left is still seated"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    probe.close().await;
+    let mut left = fs::read_dir(rig.sessions.parent().unwrap())
+        .unwrap()
+        .flatten();
+    assert!(left.all(|f| !f.file_name().to_string_lossy().starts_with(".view.")));
     let more: Vec<u8> = (1 << 20..(1 << 20) + 4096).flat_map(rig::line).collect();
     let client = rig.connect("s", "a").await;
     client.types(&more);

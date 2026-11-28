@@ -193,14 +193,11 @@ def main():
                     tty = connect('--new', '--', 'sh', '-c', program)
                     time.sleep(3.0 if fill else 1.0)
                     pane = f'{sessions}/{(set(os.listdir(sessions)) - before).pop()}'
-                    viewers = os.path.dirname(sessions)
-                    viewer = max((int(entry[6:]) for entry in os.listdir(viewers) if entry.startswith('.view.')), default=0)
                 else:
                     tty, pane = plain(f's{filled}{every}', program)
                     time.sleep(3.0 if fill else 1.0)
-                    viewer = 0
                 seen, rounds = number(pane), 0
-                cost = [ticks(pid) for pid in [server.pid, tty.proc.pid, viewer]]
+                cost = [ticks(pid) for pid in [server.pid, tty.proc.pid]]
                 began, echoes, next_key = time.monotonic(), [], time.monotonic() + 0.2
                 while time.monotonic() - began < 6:
                     # (The folders' numbers are looked at each millisecond; a key every 150 ms.)
@@ -214,8 +211,8 @@ def main():
                 took = time.monotonic() - began
                 # (`generation` is replaced twice a round: odd, then even.)
                 per = rounds / 2 / took
-                server_cpu, client_cpu, viewer_cpu = [100 * (ticks(pid) - was) / took for pid, was in zip([server.pid, tty.proc.pid, viewer], cost)]
-                cpu = f'server {server_cpu:4.1f}% remote viewer {viewer_cpu:4.1f}% client {client_cpu:4.1f}%' if name == 'koh connect' else f'viewer {client_cpu:4.1f}%'
+                server_cpu, client_cpu = [100 * (ticks(pid) - was) / took for pid, was in zip([server.pid, tty.proc.pid], cost)]
+                cpu = f'server {server_cpu:4.1f}% client {client_cpu:4.1f}%' if name == 'koh connect' else f'viewer {client_cpu:4.1f}%'
                 history = f', {os.path.getsize(pane + "/history") / 1e6:.1f} MB of history' if fill else ''
                 print(f'a line every {float(every) * 1000:2.0f} ms{history}: a key\'s echo    {name:15} {stats(echoes)}   holder rounds/s {per:5.1f}   {cpu}')
                 tty.end()

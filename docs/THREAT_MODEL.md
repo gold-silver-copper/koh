@@ -175,12 +175,12 @@ Not defended against: koh trusts the machines it runs on. The key file is 0600 i
 that koh makes 0700 and refuses if group or others may write to it; whose directory it is, koh
 does not check, and a key that is a symlink is read as the file it leads to (`src/keys.rs`).
 Sessions and jobs' logs are kept in the server's state: `$XDG_RUNTIME_DIR/koh`; where that is
-not set, the system's temporary directory under `koh-UID` (the effective user id), which koh
-does not check the ownership of. A state directory that is there is taken as it is; the
-sessions' and jobs' folders beneath it (`fux/koh-sessions` and `fux/koh-jobs`) are made 0700
-where koh makes them, and a pane's folder 0700 by fux. Anything that runs as the server's user
+not set, the system's temporary directory under `koh-UID` (the effective user id). `koh`
+refuses a state directory, `fux` folder, or workspace folder that is a link, owned by another
+user, or writable by group or others, and makes them 0700 where it makes them; a pane's folder
+is made 0700 by fux. Anything that runs as the server's user
 can type into a session, resize it, hang it up and remove it, and start a pane there that koh
 takes for a session: the files are the interface. A session's holder is no child of `koh serve`
-and is not ended with it; nor is a session's viewer when `koh serve` is killed outright: it
-reads the end of its terminal and leaves. A viewer's folder (`fux/.view.PID`) is in the server's
-state; a viewer has no keys there. On a client a session leaves nothing.
+and is not ended with it; each attached client is served by `fux::view_pane_on` inside
+`koh serve`, with no separate viewer process or `.view.PID` folder. On a client a session
+leaves nothing.

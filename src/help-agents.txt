@@ -50,15 +50,15 @@ text() {
   case " $wraps " in *" 0 "*) open= ;; esac
   { cat "$1/history.1" "$1/history" 2> /dev/null; [ -z "$open" ] || echo; } > "$2"
   before=$(($(wc -l < "$2")))
-  awk -v wraps="$wraps" 'BEGIN { split(wraps, w, " "); for (i in w) joined[w[i] + 1] = 1 } { row[NR] = $0; if ($0 != "") last = NR }
-    END { for (i = 1; i <= last; i++) printf "%s%s", (i > 1 && !joined[i] ? "\n" : ""), row[i]; print "" }' "$1/main/screen" >> "$2"
+  awk -v wraps="$wraps" 'BEGIN { split(wraps, w, " "); for (i in w) joined[w[i] + 1] = 1 }
+    { printf "%s%s", (NR > 1 && !joined[NR] ? "\n" : ""), $0 } END { print "" }' "$1/main/screen" >> "$2"
   echo $((before - top + 1))
 }
 
 # look PANE [N]: of one read of the pane (true if of one round: `generation` the same even number before and after),
 # the code of the last command that has ended, or with N of the first whose `end` is numbered above N (mark n of `marks`
 # is numbered `marks.dropped` + n), and how many marks came and went unread; into "$c" what it printed, cut at the marks'
-# bytes as `koh output --last` and fux's key `C-b C` cut, with a line break after the last line, or with no pair the screen.
+# bytes as `koh output --last` cuts (blank lines at the end kept), with a line break after the last line, or with no pair the screen.
 look() {
   g=$(cat "$1/generation"); add=$(text "$1" "$f"); cat "$1/marks.dropped" "$1/marks" > "$m"; cat "$1/shown/screen" > "$c"
   LC_ALL=C C="$c" awk -v add="$add" -v n="${2:-}" 'BEGIN { c = ENVIRON["C"] } NR == FNR { if (FNR == 1) d = $1 + 0; else if (!done) { if ($3 == "output") { o = $1; oa = $2 }
@@ -80,7 +80,10 @@ asked() {
 
 await() { # until a command has ended since this was asked (its exit code is this one's), or the session has; 124 after SECONDS
   # (Of a session that ends as this is asked there may be no reading: then no `end` is waited for.)
-  until asked=$(asked "$1") || ! alive "$1"; do sleep 0.02; done
+  tries=0; until asked=$(asked "$1") || ! alive "$1"; do
+    tries=$((tries + 1)); [ $tries -lt 50 ] || { echo "the session's marks were not read as of one moment" >&2; exit 1; }
+    sleep 0.02
+  done
   began=$(date +%s)
   while :; do
     # The first `end` of a higher number is the command: its code, what it printed, and how many marks came and went unread, of one read.

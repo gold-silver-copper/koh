@@ -11,9 +11,46 @@ binary, its tests and the fuzz targets share code, and any release may change it
 > period: **v0.4.0–v0.4.3** were tagged during a rapid follow-up series but superseded by **0.4.4**
 > before publishing, and **v0.6.0** (encrypted-at-rest keys, vt100 containment, per-node-id authz) was
 > developed and folded into **0.7.0** rather than released on its own. Published versions:
-> 0.1.0–0.3.2, 0.4.4, 0.5.0, 0.7.0–0.12.0, 0.13.0, 0.14.0, 0.15.0, 0.16.0, 0.17.0, 0.17.1, 0.17.2, 0.18.0, 0.18.1, 0.19.0, 0.19.1, 0.19.2 and 0.19.3 (0.12.1 is tag-only).
+> 0.1.0–0.3.2, 0.4.4, 0.5.0, 0.7.0–0.12.0, 0.13.0, 0.14.0, 0.15.0, 0.16.0, 0.17.0, 0.17.1, 0.17.2, 0.18.0, 0.18.1, 0.19.0, 0.19.1, 0.19.2, 0.19.3 and 0.19.4 (0.12.1 is tag-only).
 
 ## [Unreleased]
+
+## [0.19.4] — 2026-11-28
+
+The protocol is 0.19.0's (`koh/21`): clients and servers of 0.19.0 to 0.19.4 work together.
+
+### Changed
+
+- koh carries `fux` 0.46.0 (`fuxix` 0.13.1), and `koh serve` views each attached session
+  directly in-process (`fux::view_pane_on`) instead of allocating a second PTY and spawning a
+  `koh view-session` child process: reconnecting to a busy or deaf session yields the older
+  stream at once instead of waiting up to two seconds, and no `STATE/fux/.view.PID` folders are
+  made.
+
+### Fixed
+
+- `koh exec` and `koh rsh`: if the client's `stdin` stream is reset or lost mid-transfer (or a
+  local `stdin` read fails), `koh serve` now hangs up the remote command's process group while
+  holding its `stdin` pipe open instead of closing `stdin` as a clean EOF.
+- `koh output --last`, `koh wait --session`, and the script in `koh help-agents` now keep
+  trailing blank lines of a command's output up to its `end` mark even before the next prompt is
+  drawn, and the script's `wait` bounds its initial mark read instead of spinning if a pane's
+  `generation` stays odd.
+- `koh serve` refuses a state directory (such as `$TMPDIR/koh-UID` when `XDG_RUNTIME_DIR` is
+  unset) that is owned by another user or writable by group or others (a link is followed and
+  what it leads to is checked).
+- `koh exec` and `koh rsh`: a client stopped mid-input (a signal, or its output closed) resets
+  its `stdin` stream instead of letting it end as a clean EOF, so the remote command is hung up
+  rather than taking part of its input for all of it.
+- A same-client reconnect yields at once even while the older attach is passing on what was
+  typed to a deaf session, and a client's resize is clamped as its first size is.
+
+### Removed
+
+- The internal `koh view-session` subcommand, `koh::atomic_write`, and duplicate CLI/peer-list
+  scaffolding.
+- `koh serve` no longer sweeps `STATE/fux/.view.PID` folders at start: one left by a 0.19.3
+  server that was killed stays until removed by hand.
 
 ## [0.19.3] — 2026-11-28
 

@@ -132,13 +132,7 @@ pub struct Attach {
 /// A name a session may have: one of fux's names (letters, digits, `.`, `_` and `-`, at most 64,
 /// no dot first, none that fux keeps), and so one folder: never a path. Each end holds the
 /// other's word to it.
-pub fn session_name(name: &str) -> bool {
-    let letters = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
-    // (And none of the four names fux keeps for itself in a session and a workspace.)
-    let kept = ["-", "colours", "keyboard", "layout"].contains(&name);
-    let fits = !name.is_empty() && name.len() <= 64 && !name.starts_with('.');
-    fits && !kept && name.bytes().all(letters)
-}
+pub use fux::is_name as session_name;
 
 /// What follows `Ok` on an attach: the session's name and its run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

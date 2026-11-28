@@ -208,7 +208,7 @@ impl Client {
             }
         };
         let run = async {
-            let (mut send, mut recv) =
+            let (send, mut recv) =
                 self.request(&Request::Exec { argv, cwd })
                     .await
                     .map_err(|e| match e.code {
@@ -217,23 +217,35 @@ impl Client {
                     })?;
             let mut stdin_task = tokio::task::JoinSet::new();
             stdin_task.spawn(async move {
+                // (A stream let go of unfinished ends as a reset, not as the end of the input:
+                // a command whose client was stopped mid-way does not take a part for the whole.)
+                let mut input = Unfinished(Some(send));
+                let Some(send) = input.0.as_mut() else { return };
                 if !std::io::stdin().is_terminal() {
                     let mut buf = vec![0u8; 32 << 10];
-                    while let Ok((Ok(n @ 1..), b)) = tokio::task::spawn_blocking(move || {
-                        let n = io_wait(&mut std::io::stdin().lock(), fuxix::POLLIN, |s| {
-                            s.read(&mut buf)
-                        });
-                        (n, buf)
-                    })
-                    .await
-                    {
-                        buf = b;
-                        let slice = buf.get(..n).unwrap_or_default();
-                        if send.write_all(slice).await.is_err() {
-                            return;
+                    loop {
+                        let read = tokio::task::spawn_blocking(move || {
+                            let n = io_wait(&mut std::io::stdin().lock(), fuxix::POLLIN, |s| {
+                                s.read(&mut buf)
+                            });
+                            (n, buf)
+                        })
+                        .await;
+                        match read {
+                            Ok((Ok(0), _)) => break,
+                            Ok((Ok(n), b)) => {
+                                buf = b;
+                                let slice = buf.get(..n).unwrap_or_default();
+                                if send.write_all(slice).await.is_err() {
+                                    return;
+                                }
+                            }
+                            _ => return,
                         }
                     }
                 }
+                let _ = send.finish();
+                input.0 = None;
             });
             loop {
                 let (is_out, b) = match recv_msg_opt::<ExecServerMsg>(&mut recv, MAX_CHUNK).await {
@@ -1119,6 +1131,17 @@ pub fn parse_signal(s: &str) -> Result<i32> {
         "KILL" => Ok(9),
         "TERM" => Ok(15),
         _ => Err(KohError::usage(format!("unknown signal {s:?}"))),
+    }
+}
+
+/// A command's input stream that is reset when it is let go of before it was finished.
+struct Unfinished(Option<SendStream>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(send) = &mut self.0 {
+            let _ = send.reset(0u32.into());
+        }
     }
 }
 

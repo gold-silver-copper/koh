@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder};
+use std::io::ErrorKind;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -119,7 +120,10 @@ async fn open(name: &str, hello: Hello, start: Option<Start>) -> Result<UnixStre
     let path = socket(name)?;
     let (mut sock, hello) = match (UnixStream::connect(&path).await, start) {
         (Ok(sock), _) => (sock, hello),
-        (Err(_), Some(start)) => (begin(name, &path)?, Hello::Start(start)),
+        (Err(_), Some(start)) => match begin(name, &path)? {
+            (sock, true) => (sock, Hello::Start(start)),
+            (sock, false) => (sock, hello),
+        },
         (Err(_), None) => {
             let none = format!("no session {name:?}");
             return Err(KohError::new(Exit::NOT_FOUND, none));
@@ -130,11 +134,37 @@ async fn open(name: &str, hello: Hello, start: Option<Start>) -> Result<UnixStre
     Ok(sock)
 }
 
-/// Starts `koh hold NAME` on a socket bound here, and connects to it before the session runs,
-/// so that its first connection is this one.
-fn begin(name: &str, path: &Path) -> Result<UnixStream> {
-    // (A socket that nobody answers is a session's that was killed.)
-    let _ = fs::remove_file(path);
+/// The session at `path`, connected to: one that another started meanwhile (`false`), or one
+/// started here (`true`). That is `koh hold NAME` on a socket bound here, connected to before
+/// the session runs, so that its first connection is this one.
+///
+/// One at a time does this, of all of the user's sessions: what one finds at `path` is no
+/// other's that is half begun. A socket goes only here, if nobody listens on it (a session's
+/// that was killed), and in its own session as it ends.
+fn begin(name: &str, path: &Path) -> Result<(UnixStream, bool)> {
+    let dir = path.parent().unwrap_or(path);
+    let lock = fuxix::open(dir, false).and_then(|dir| dir.lock().map(|()| dir));
+    let _lock = lock.map_err(|e| failed(dir, e))?;
+    let connected = std::os::unix::net::UnixStream::connect(path);
+    let began = match connected {
+        Ok(sock) => Ok((sock, false)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            let _ = fs::remove_file(path);
+            let started = spawn_hold(name, path);
+            if started.is_err() {
+                let _ = fs::remove_file(path);
+            }
+            started.map(|sock| (sock, true))
+        }
+        Err(e) => Err(failed(path, e)),
+    };
+    let (sock, new) = began?;
+    let sock = sock.set_nonblocking(true).map(|()| sock);
+    let sock = sock.and_then(UnixStream::from_std);
+    Ok((sock.map_err(|e| failed(path, e))?, new))
+}
+
+fn spawn_hold(name: &str, path: &Path) -> Result<std::os::unix::net::UnixStream> {
     let listener = std::os::unix::net::UnixListener::bind(path).map_err(|e| failed(path, e))?;
     let sock = std::os::unix::net::UnixStream::connect(path).map_err(|e| failed(path, e))?;
     let exe = std::env::current_exe().map_err(|e| KohError::failed(format!("no koh: {e}")))?;
@@ -148,9 +178,7 @@ fn begin(name: &str, path: &Path) -> Result<UnixStream> {
     // (Not waited for: tokio reaps it if it ends while this server lives, and init if later.)
     let started = tokio::process::Command::from(hold).spawn();
     started.map_err(|e| KohError::new(Exit::CANNOT_START, format!("koh hold: {e}")))?;
-    let sock = sock.set_nonblocking(true).map(|()| sock);
-    sock.and_then(UnixStream::from_std)
-        .map_err(|e| failed(path, e))
+    Ok(sock)
 }
 
 /// `koh connect --session NAME` on the server: the session's stream, relayed both ways as it
@@ -204,7 +232,8 @@ pub(crate) async fn screen(name: &str) -> Result<String> {
 }
 
 /// `koh hold NAME`: a session, on the socket that is its standard input. It ends with its
-/// program, and takes its socket away first.
+/// program, and takes its socket away first; or, if it cannot start it, as it ends. (No other
+/// takes the socket away while this listens on it, and so it is this session's.)
 pub async fn hold() -> Result<()> {
     let listener = std::io::stdin().as_fd().try_clone_to_owned();
     let listener = listener.map(std::os::unix::net::UnixListener::from);
@@ -217,7 +246,9 @@ pub async fn hold() -> Result<()> {
         .map(Path::to_path_buf)
         .unwrap_or_default();
     let held = run(&listener, &path).await;
-    let _ = fs::remove_file(&path);
+    if held.is_err() {
+        let _ = fs::remove_file(&path);
+    }
     held
 }
 
@@ -391,8 +422,8 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
         },
     };
     let size = match hello {
-        // (Started again under a name that lives, as two clients may: it is attached.)
-        Hello::Start(start) => start.size,
+        // (A session is started once, by the connection it begins with.)
+        Hello::Start(_) => return,
         Hello::Attach(size) => size,
         Hello::Screen => {
             let screen = {

@@ -14,7 +14,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use koh::Exit;
 use koh::client::Client;
 use koh::keys::{Role, Route, load_or_create_key};
-use koh::proto::{MAX_CHUNK, MAX_CTRL, Request, recv_msg, send_msg};
+use koh::proto::{
+    Connect, MAX_CHUNK, MAX_CTRL, Request, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, recv_msg,
+    send_msg,
+};
 use koh::server::{RunningServer, ServeOptions, start_server};
 
 struct TempDir(PathBuf);
@@ -728,10 +731,25 @@ impl Host {
 
     /// `koh connect --session NAME` to this server, in a terminal of the test's.
     fn session(&self, name: &str) -> InTerminal {
+        self.session_with(name, &[])
+    }
+
+    /// `koh connect --session NAME MORE...`.
+    fn session_with(&self, name: &str, more: &[&str]) -> InTerminal {
         let addr = self.addr();
-        let args = [self.id.as_str(), "--direct", &addr, "--session", name];
+        let mut args = vec![self.id.as_str(), "--direct", &addr, "--session", name];
+        args.extend(more);
         let (config, runtime) = (self.tmp.0.join("cli_cfg"), self.tmp.0.join("crun"));
         InTerminal::connect(&config, &runtime, &args)
+    }
+
+    /// A client of this server's in this process, with the client's key.
+    async fn client(&self) -> Client {
+        let (id, addr) = (self.id.parse().unwrap(), self.addr().parse().unwrap());
+        let route = Some(Route::Direct(addr));
+        Client::connect_direct(self.key("cli_cfg"), id, route, true)
+            .await
+            .unwrap()
     }
 
     /// `koh WORD SERVER MORE...` to this server: how it ended, and what it printed.
@@ -926,6 +944,129 @@ fn two_clients_share_a_session_and_a_redraw_has_the_alternate_screen_and_modes()
     );
     one.types(b"exit\n");
     assert_eq!((one.ends(), two.ends()), (Some(0), Some(0)));
+}
+
+/// A session's socket's first word, as `koh serve` says it (`Hello::Attach`, of 80 by 24), and
+/// then what is typed, each a frame of the socket's.
+fn attach_and_type(typed: &[u8]) -> Vec<u8> {
+    let size = ViewSize {
+        cols: 80,
+        rows: 24,
+        xpixel: 0,
+        ypixel: 0,
+    };
+    let hello = [vec![1], postcard::to_allocvec(&size).unwrap()].concat();
+    let typed = postcard::to_allocvec(&ViewInput::Bytes(typed.to_vec())).unwrap();
+    let frame = |body: &[u8]| [&(body.len() as u32).to_be_bytes()[..], body].concat();
+    [frame(&hello), frame(&typed)].concat()
+}
+
+/// The pid of `pid`'s parent.
+fn parent_of(pid: &str) -> String {
+    let ps = Command::new("ps").args(["-o", "ppid=", "-p", pid]).output();
+    String::from_utf8(ps.unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn a_session_that_ends_takes_away_its_own_socket_and_no_other() {
+    let host = Host::start("sess-own", &[]);
+    let socket = host.tmp.0.join("run/koh/sessions/own");
+    // A program that, once it is typed to, draws more than a client that takes nothing can be
+    // sent, and ends.
+    let script = "echo $$ > \"$0\"; read go; head -c 3000000 /dev/zero | tr '\\0' x";
+    let pid = host.tmp.0.join("pid");
+    let mut first = host.session_with("own", &["--", "sh", "-c", script, pid.to_str().unwrap()]);
+    let shell = KillPid::new(pid);
+    let old = parent_of(&shell.pid());
+    first.until("the session runs", |_| socket.exists());
+    drop(first);
+    // A client of the session's own that takes nothing: the session's end waits on it.
+    let mut stalled = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    stalled.write_all(&attach_and_type(b"go\n")).unwrap();
+    until("the program's end takes the socket away", || {
+        !socket.exists()
+    });
+    // Meanwhile a session of that name starts anew; and then the old one ends.
+    let mut tty = host.session("own");
+    let (_shell, _) = shell_of(&mut tty, &host.tmp.0.join("new.pid"));
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut taken = Vec::new();
+    stalled.read_to_end(&mut taken).unwrap();
+    until("the old session is gone", || !pid_running(&old));
+    // The new one's socket is its own still: it is there, and the session is found by it.
+    assert!(socket.exists());
+    assert_eq!(
+        host.said("sessions", &[]),
+        (Some(0), "own\tattached\n".into())
+    );
+    tty.types(b"exit\n");
+    assert_eq!(tty.ends(), Some(0));
+}
+
+#[test]
+fn first_attaches_at_once_start_one_program() {
+    let host = Host::start("sess-race", &[]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pids = runtime.block_on(async {
+        let mut clients = Vec::new();
+        for _ in 0..16 {
+            clients.push(host.client().await);
+        }
+        let asks = Connect {
+            size: ViewSize {
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+            },
+            term: String::new(),
+            argv: sh("echo pid-$$-; exec sleep 60"),
+            cwd: None,
+            session: Some("race".into()),
+            create: true,
+        };
+        // Sixteen clients ask at once to attach to a session that is not there; each is shown
+        // the pid of the program it attached to.
+        let mut attaching = tokio::task::JoinSet::new();
+        for client in clients {
+            let asks = Request::Connect(asks.clone());
+            attaching.spawn(async move {
+                let (send, mut recv) = client.request(&asks).await.unwrap();
+                let mut drawn = Vec::new();
+                loop {
+                    let next = recv_msg::<ViewOutput>(&mut recv, VIEW_FRAME);
+                    let next = tokio::time::timeout(Duration::from_secs(20), next).await;
+                    let ViewOutput::Bytes(bytes) = next.unwrap().unwrap() else {
+                        panic!("the program ended");
+                    };
+                    drawn.extend(bytes);
+                    let drawn = String::from_utf8_lossy(&drawn);
+                    if let Some(pid) = drawn.split("pid-").nth(1).and_then(|at| at.split_once('-'))
+                    {
+                        return (pid.0.to_string(), client, send, recv);
+                    }
+                }
+            });
+        }
+        let mut pids = std::collections::BTreeSet::new();
+        let mut attached = Vec::new();
+        while let Some(joined) = attaching.join_next().await {
+            let (pid, client, send, recv) = joined.unwrap();
+            pids.insert(pid);
+            attached.push((client, send, recv));
+        }
+        pids
+    });
+    for pid in &pids {
+        signal(pid, "-KILL");
+    }
+    // One program, which they share.
+    assert_eq!(pids.len(), 1, "{pids:?}");
 }
 
 /// A program that takes what is typed as it is typed, into the file `out`: it says READY once

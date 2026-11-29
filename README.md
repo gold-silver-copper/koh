@@ -43,14 +43,16 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
   - **With no session** the run has no name and is kept nowhere: leaving, a closed terminal,
     SIGTERM or a lost link hangs the program's process group up, as `koh exec` does, and
     after a reconnect **the command is run again**.
-  - **A session:** `koh connect SERVER --session NAME [-- PROG…]` attaches to the session
-    `NAME`, and starts it with `PROG` if none of that name lives. A session is a process of its
+  - **A session:** `koh connect SERVER --session NAME [-C DIR] [-- PROG…]` attaches to the
+    session `NAME`, and starts it with `PROG` in `DIR` if none of that name lives (they are
+    looked at only then). A session is a process of its
     own on the server, `koh hold NAME`, that owns the pty, the program and a terminal emulator
     (`fux-vt`) of its screen; `koh serve` reaches it through a socket in a private folder
     (`$XDG_RUNTIME_DIR/koh/sessions/NAME`). Leaving or losing the link leaves the program
     running. On every attach koh draws the screen as the emulator has it (its rows with their
-    colours, the alternate screen, the cursor, and the modes the program set: bracketed
-    paste, mouse, application keys), then passes the program's bytes through; a client that
+    colours, the alternate screen, each screen's saved cursor, the scroll region, the cursor
+    and its pen, and the modes the program set: bracketed paste, mouse, application keys),
+    then passes the program's bytes through; a client that
     falls more than 1 MiB behind is sent the screen anew in place of what it missed. After a
     lost link koh attaches again by itself. Any number of terminals may show one session. The
     session ends when its program does, and its socket with it.

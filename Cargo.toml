@@ -14,7 +14,7 @@ include = ["/src/**", "/README.md", "/COPYING", "/SECURITY.md", "/docs/THREAT_MO
 
 [dependencies]
 fux = "0.45.2"
-fux-vt = "0.20.1"
+fux-vt = { git = "https://github.com/gold-silver-copper/fux", branch = "vt-getters" }
 fuxix = "0.13.0"
 iroh = "=1.3.0"
 postcard = { version = "=1.1.3", default-features = false, features = ["use-std"] }

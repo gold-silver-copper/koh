@@ -748,7 +748,7 @@ version = "0.45.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6abbd7357ff740a8491729dc8d86b1e52ae4f2bed66120fefd057d2d3abe2b1"
 dependencies = [
- "fux-vt",
+ "fux-vt 0.20.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "fuxix",
 ]
 
@@ -757,6 +757,11 @@ name = "fux-vt"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d945717c5b69d719b73ba95cf4b97e307fdc0a89a8b08a8366f4444dc13e8115"
+
+[[package]]
+name = "fux-vt"
+version = "0.20.1"
+source = "git+https://github.com/gold-silver-copper/fux?branch=vt-getters#b5173db6adda85d524b22c910274459170756852"
 
 [[package]]
 name = "fuxix"
@@ -1438,7 +1443,7 @@ name = "koh"
 version = "0.19.4"
 dependencies = [
  "fux",
- "fux-vt",
+ "fux-vt 0.20.1 (git+https://github.com/gold-silver-copper/fux?branch=vt-getters)",
  "fuxix",
  "iroh",
  "postcard",

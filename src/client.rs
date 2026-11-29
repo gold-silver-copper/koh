@@ -699,13 +699,7 @@ impl Console {
             loop {
                 match recv_msg::<ViewOutput>(recv, VIEW_FRAME).await {
                     Ok(ViewOutput::Bytes(bytes)) => {
-                        *drawn = true;
-                        pushed.saw(&bytes);
-                        let written = match out {
-                            Some(out) => out.send(bytes).await.is_ok(),
-                            None => false,
-                        };
-                        if !written {
+                        if !hand(out.as_ref(), drawn, pushed, bytes).await {
                             return Ok(Some(0));
                         }
                     }
@@ -752,6 +746,27 @@ impl Console {
         }
         ended
     }
+}
+
+/// What the program drew, handed to the terminal's writer once it has room for it, and only then
+/// counted as drawn (nothing waits between: what is left before it is handed is not counted).
+/// False if the writer is gone.
+async fn hand(
+    out: Option<&mpsc::Sender<Vec<u8>>>,
+    drawn: &mut bool,
+    pushed: &mut Pushed,
+    bytes: Vec<u8>,
+) -> bool {
+    let Some(room) = (match out {
+        Some(out) => out.reserve().await.ok(),
+        None => None,
+    }) else {
+        return false;
+    };
+    *drawn = true;
+    pushed.saw(&bytes);
+    room.send(bytes);
+    true
 }
 
 fn size(tty: &File) -> ViewSize {
@@ -987,6 +1002,25 @@ mod tests {
         // Popped more than were pushed, they are none; and a full reset empties them.
         assert_eq!(back(&[b"\x1b[>1u\x1b[<5u"]), none);
         assert_eq!(back(&[b"\x1b[>1u\x1bc"]), none);
+    }
+
+    #[tokio::test]
+    async fn what_the_terminal_is_not_handed_is_not_counted_as_drawn() {
+        // The terminal's writer has no room; a push it is not handed before koh leaves is not
+        // popped. Once it has room, it is handed, and popped at the end.
+        let (out, mut written) = mpsc::channel(1);
+        out.send(Vec::new()).await.unwrap();
+        let (mut drawn, mut pushed) = (false, Pushed::default());
+        let push = || b"\x1b[>1u".to_vec();
+        let handed = hand(Some(&out), &mut drawn, &mut pushed, push());
+        let left = tokio::time::timeout(Duration::from_millis(50), handed).await;
+        assert!(left.is_err());
+        assert!(!drawn);
+        assert_eq!(reset(&pushed), reset(&Pushed::default()));
+        written.recv().await.unwrap();
+        assert!(hand(Some(&out), &mut drawn, &mut pushed, push()).await);
+        let popped = String::from_utf8(reset(&pushed)).unwrap();
+        assert!(drawn && popped.ends_with("\x1b[<1u"));
     }
 
     /// What `keys` would send of what was typed in these reads, and the code it ends koh with.

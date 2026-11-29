@@ -11,9 +11,37 @@ binary, its tests and the fuzz targets share code, and any release may change it
 > period: **v0.4.0–v0.4.3** were tagged during a rapid follow-up series but superseded by **0.4.4**
 > before publishing, and **v0.6.0** (encrypted-at-rest keys, vt100 containment, per-node-id authz) was
 > developed and folded into **0.7.0** rather than released on its own. Published versions:
-> 0.1.0–0.3.2, 0.4.4, 0.5.0, 0.7.0–0.12.0, 0.13.0, 0.14.0, 0.15.0, 0.16.0, 0.17.0, 0.17.1, 0.17.2, 0.18.0, 0.18.1, 0.19.0, 0.19.1, 0.19.2 and 0.19.3 (0.12.1 is tag-only).
+> 0.1.0–0.3.2, 0.4.4, 0.5.0, 0.7.0–0.12.0, 0.13.0, 0.14.0, 0.15.0, 0.16.0, 0.17.0, 0.17.1, 0.17.2, 0.18.0, 0.18.1, 0.19.0, 0.19.1, 0.19.2, 0.19.3 and 0.19.4 (0.12.1 is tag-only).
 
 ## [Unreleased]
+
+## [0.19.4] — 2026-11-28
+
+The protocol is 0.19.0's (`koh/21`): clients and servers of 0.19.0 to 0.19.4 work together.
+
+### Fixed
+
+- `koh exec` and `koh rsh`: a `stdin` that is cut off (the link reset mid-transfer, or the client
+  stopped by a signal, by its output closing, or before the server answered) is no longer taken
+  for the end of the input. The client resets the stream instead of finishing it, and `koh serve`
+  holds the command's `stdin` open until it has hung the command up.
+- `koh output --last`, `koh wait --session` and the script in `koh help-agents` keep the blank
+  lines at the end of a command's output up to its `end` mark, also before the next prompt is
+  drawn; the script's `wait` gives up after a second of not reading the marks as of one moment.
+- `koh serve` refuses a state directory (such as `$TMPDIR/koh-UID` when `XDG_RUNTIME_DIR` is
+  unset), `fux` folder or workspace folder that is another user's or writable by group or others
+  (a link is followed, and what it leads to is checked).
+
+### Changed
+
+- koh carries fux 0.45.2: closing a pane with `Ctrl-b x y` is immediate, and a pane's holder
+  answers from `colours` and `keyboard` only when they are the user's own.
+- A session's name is fux's (`fux::is_name`), as it was in effect.
+
+### Removed
+
+- `koh::atomic_write` and the duplicated peer-list and connection code of the CLI (`koh servers`
+  and `koh clients` share it; their lists are written with `fux::replace`).
 
 ## [0.19.3] — 2026-11-28
 

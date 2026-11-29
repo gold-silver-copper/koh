@@ -435,11 +435,17 @@ async fn handle_exec(
         })?;
     let pgid = child.id();
 
-    let stdin = child.stdin.take();
-    let input = async move {
-        if let Some(mut pipe) = stdin {
-            let _ = tokio::io::copy(&mut recv, &mut pipe).await;
+    // (A stdin reset, not ended, is held open until the command is hung up: it takes no end of
+    // input for all of it.)
+    let mut stdin = child.stdin.take();
+    let input = async {
+        if let Some(pipe) = &mut stdin
+            && let Err(e) = tokio::io::copy(&mut recv, pipe).await
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return;
         }
+        stdin = None;
         drop(recv);
         std::future::pending::<()>().await
     };

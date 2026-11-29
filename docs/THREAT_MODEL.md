@@ -175,10 +175,11 @@ Not defended against: koh trusts the machines it runs on. The key file is 0600 i
 that koh makes 0700 and refuses if group or others may write to it; whose directory it is, koh
 does not check, and a key that is a symlink is read as the file it leads to (`src/keys.rs`).
 Sessions and jobs' logs are kept in the server's state: `$XDG_RUNTIME_DIR/koh`; where that is
-not set, the system's temporary directory under `koh-UID` (the effective user id), which koh
-does not check the ownership of. A state directory that is there is taken as it is; the
-sessions' and jobs' folders beneath it (`fux/koh-sessions` and `fux/koh-jobs`) are made 0700
-where koh makes them, and a pane's folder 0700 by fux. Anything that runs as the server's user
+not set, the system's temporary directory under `koh-UID` (the effective user id). koh refuses
+a state directory, `fux` folder, or sessions' or jobs' folder (`fux/koh-sessions`,
+`fux/koh-jobs`) that is another user's or writable by group or others (a link is followed, and
+what it leads to is checked), and makes them 0700 where it makes them; a pane's folder is made
+0700 by fux. Anything that runs as the server's user
 can type into a session, resize it, hang it up and remove it, and start a pane there that koh
 takes for a session: the files are the interface. A session's holder is no child of `koh serve`
 and is not ended with it; nor is a session's viewer when `koh serve` is killed outright: it

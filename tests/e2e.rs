@@ -1174,8 +1174,7 @@ async fn a_session_is_a_pane_kept_by_koh_hold_and_shown_by_a_viewer_on_the_serve
     );
     assert_eq!(fux::run_of(&pane), Some(attached.run));
     // Its holder is this binary under the word `hold`, with the lock on the folder: fux's proof
-    // that it lives. It is no child of `koh serve`. Its viewer is this binary too, a child of
-    // `koh serve`.
+    // that it lives. It is no child of `koh serve`, whose viewer of it runs inside itself.
     let words = |pid: &str| {
         let args = ps(pid, "args=");
         let words = args.split_whitespace().take(2).map(String::from);

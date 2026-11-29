@@ -479,20 +479,91 @@ struct Console {
     /// terminal has said that there is no link.
     drawn: bool,
     said: bool,
-    /// Whether a program pushed the keyboard's flags (kitty's protocol): they are taken back
-    /// with the rest then, and else not, for they would be the user's shell's.
-    flags: bool,
+    /// The keyboard's flags that a program pushed and has not popped since the terminal was
+    /// last put back: those are popped with the rest, and no more.
+    pushed: Pushed,
 }
 
 /// What puts the terminal back from whatever a program left it in, the program not being there to:
 /// what was cut is ended (a sequence, a string), then what a frame begins is ended and the
 /// scroll region is the whole screen, and then all that fux's viewer puts back when it leaves
-/// (its modes off, the main screen, the title; the keyboard's flags taken back if a program
-/// pushed them, `flags`).
-fn reset(flags: bool) -> Vec<u8> {
-    let leaving = String::from_utf8_lossy(fux::LEAVING);
-    let leaving = leaving.replace("\x1b[<u", if flags { "\x1b[<u" } else { "" });
-    [b"\x18\x1b\\\x1b[?2026l\x1b[r", leaving.as_bytes()].concat()
+/// (its modes off, the main screen, the title). The keyboard's flags a program `pushed` are
+/// popped on the screen it pushed them on: the alternate one's before the main screen is back,
+/// and the main one's after.
+fn reset(pushed: &Pushed) -> Vec<u8> {
+    let pops = |n: usize| match n {
+        0 => String::new(),
+        n => format!("\x1b[<{n}u"),
+    };
+    let leaving = String::from_utf8_lossy(fux::LEAVING).replace("\x1b[<u", "");
+    let [main, alt] = pushed.on;
+    let alt = if pushed.alt { pops(alt) } else { String::new() };
+    format!("\x18\x1b\\\x1b[?2026l\x1b[r{alt}{leaving}{}", pops(main)).into_bytes()
+}
+
+/// The keyboard's flags a program pushed (kitty's protocol, `ESC [ > N u`) and has not popped
+/// (`ESC [ < N u`), on the main screen and on the alternate one, as what it drew says: read a
+/// piece at a time, with a sequence cut between two pieces read whole.
+#[derive(Default)]
+struct Pushed {
+    /// The start of a sequence that the last piece ended with.
+    cut: Vec<u8>,
+    alt: bool,
+    on: [usize; 2],
+}
+
+impl Pushed {
+    fn saw(&mut self, piece: &[u8]) {
+        let drawn = [std::mem::take(&mut self.cut).as_slice(), piece].concat();
+        let mut rest = drawn.as_slice();
+        while let Some(at) = rest.iter().position(|&b| b == 0x1b) {
+            let sequence = rest.get(at..).unwrap_or_default();
+            rest = sequence.get(1..).unwrap_or_default();
+            if sequence == b"\x1b" {
+                self.cut = sequence.to_vec();
+            } else if sequence.starts_with(b"\x1bc") {
+                // (A full reset, which empties both.)
+                (self.alt, self.on) = (false, [0, 0]);
+            }
+            let Some(inside) = sequence.strip_prefix(b"\x1b[") else {
+                continue;
+            };
+            let length = inside.iter().take_while(|b| (0x20..=0x3f).contains(*b));
+            let length = length.count();
+            let (Some(params), Some(last)) = (inside.get(..length), inside.get(length)) else {
+                // (A sequence longer than any of these is none of them.)
+                if sequence.len() <= 32 {
+                    self.cut = sequence.to_vec();
+                }
+                break;
+            };
+            self.control(params, *last);
+        }
+    }
+
+    fn control(&mut self, params: &[u8], last: u8) {
+        let numbers = |text: &[u8]| {
+            let text = String::from_utf8_lossy(text).into_owned();
+            let numbers = text.split(';').map(|n| n.parse::<usize>().ok());
+            numbers.collect::<Vec<_>>()
+        };
+        let [main, alt] = &mut self.on;
+        let on = if self.alt { alt } else { main };
+        match (params.split_first(), last) {
+            (Some((b'>', _)), b'u') => *on = on.saturating_add(1),
+            (Some((b'<', n)), b'u') => {
+                let n = numbers(n).first().copied().flatten().unwrap_or(1);
+                *on = on.saturating_sub(n.max(1));
+            }
+            (Some((b'?', modes)), b'h' | b'l') => {
+                let alt = |n: &Option<usize>| matches!(n, Some(47 | 1047 | 1049));
+                if numbers(modes).iter().any(alt) {
+                    self.alt = last == b'h';
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Console {
@@ -548,7 +619,7 @@ impl Console {
             writer: Some(writer),
             drawn: false,
             said: false,
-            flags: false,
+            pushed: Pushed::default(),
         })
     }
 
@@ -567,7 +638,8 @@ impl Console {
     /// Puts the terminal back, if the program drew on it since it last was.
     async fn reset(&mut self) {
         if std::mem::take(&mut self.drawn) {
-            self.write(reset(self.flags)).await;
+            let pushed = std::mem::take(&mut self.pushed);
+            self.write(reset(&pushed)).await;
         }
     }
 
@@ -620,7 +692,7 @@ impl Console {
             typed,
             out,
             drawn,
-            flags,
+            pushed,
             ..
         } = self;
         let draws = async {
@@ -628,7 +700,7 @@ impl Console {
                 match recv_msg::<ViewOutput>(recv, VIEW_FRAME).await {
                     Ok(ViewOutput::Bytes(bytes)) => {
                         *drawn = true;
-                        *flags |= pushes_flags(&bytes);
+                        pushed.saw(&bytes);
                         let written = match out {
                             Some(out) => out.send(bytes).await.is_ok(),
                             None => false,
@@ -680,18 +752,6 @@ impl Console {
         }
         ended
     }
-}
-
-/// Whether `bytes` push the keyboard's flags (`ESC [ > N u`). (One cut between two pieces is
-/// not seen.)
-fn pushes_flags(bytes: &[u8]) -> bool {
-    (0..bytes.len()).any(|at| {
-        let Some(numbers) = bytes.get(at..).and_then(|b| b.strip_prefix(b"\x1b[>")) else {
-            return false;
-        };
-        let digits = numbers.iter().take_while(|b| b.is_ascii_digit()).count();
-        numbers.get(digits) == Some(&b'u')
-    })
 }
 
 fn size(tty: &File) -> ViewSize {
@@ -903,17 +963,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_keyboards_flags_are_taken_back_only_where_a_program_pushed_them() {
-        assert!(pushes_flags(b"ab\x1b[>1u") && pushes_flags(b"\x1b[>u"));
-        assert!(!pushes_flags(b"\x1b[>c\x1b[>4;1m\x1b[<u") && !pushes_flags(b"\x1b[>"));
-        // What puts the terminal back takes the keyboard's flags back if a program pushed
-        // them, and not if none did: they would be the shell's.
-        let back = |flags| String::from_utf8(reset(flags)).unwrap();
-        assert!(
-            back(true).starts_with("\x18\x1b\\\x1b[?2026l\x1b[r")
-                && back(true).contains("\x1b[<u\x1b[?1049l")
-        );
-        assert_eq!(back(false), back(true).replace("\x1b[<u", ""));
+    fn the_keyboards_flags_that_are_popped_at_the_end_are_those_still_pushed() {
+        let back = |pieces: &[&[u8]]| {
+            let mut pushed = Pushed::default();
+            pieces.iter().for_each(|piece| pushed.saw(piece));
+            String::from_utf8(reset(&pushed)).unwrap()
+        };
+        let none = back(&[]);
+        assert!(none.starts_with("\x18\x1b\\\x1b[?2026l\x1b[r") && !none.contains("\x1b[<"));
+        // Pushed and popped again, in pieces cut anywhere: none is popped. Nor what is none of
+        // the two (other sequences that end in `u`, or in another letter after `>` and `<`).
+        let balanced: [&[u8]; 4] = [b"ab\x1b[>1", b"u\x1b", b"[<", b"u\x1b[>c\x1b[>4;1m\x1b[?u"];
+        assert_eq!(back(&balanced), none);
+        // Pushed once on the main screen, and on the alternate one three times and popped
+        // twice: one is popped there before the main screen is back, and one on it after.
+        let pushed: [&[u8]; 3] = [
+            b"\x1b[>1u\x1b[?1049h\x1b[>1u",
+            b"\x1b[>3u\x1b[<u",
+            b"\x1b[>2u\x1b[<1u",
+        ];
+        let both = none.replace("\x1b[r", "\x1b[r\x1b[<1u") + "\x1b[<1u";
+        assert_eq!(back(&pushed), both);
+        // Popped more than were pushed, they are none; and a full reset empties them.
+        assert_eq!(back(&[b"\x1b[>1u\x1b[<5u"]), none);
+        assert_eq!(back(&[b"\x1b[>1u\x1bc"]), none);
     }
 
     /// What `keys` would send of what was typed in these reads, and the code it ends koh with.

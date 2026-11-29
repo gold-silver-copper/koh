@@ -15,6 +15,26 @@ binary, its tests and the fuzz targets share code, and any release may change it
 
 ## [Unreleased]
 
+The protocol is new (`koh/23`): clients and servers before this do not work with it.
+
+### Changed
+
+- `koh connect HOST [--session NAME] [-- PROG]`: a named session is a `koh hold` process of its own
+  that keeps the program, its pty and an emulator of its screen (fux-vt), reached by `koh serve`
+  through a private socket in `STATE/sessions/`. It outlives its clients and `koh serve`; every
+  attach is drawn anew from the emulator (both screens, the saved cursors, the scroll region, the
+  pen, a waiting wrap and the input modes); a client too far behind is drawn anew instead of fed its
+  backlog. Without a name, connect runs the program on a plain pty, like ssh.
+- `koh sessions` lists the sessions and whether a client is attached; `koh output --session` prints
+  a session's screen.
+- koh needs no fux on the server and carries none: it no longer reads fux's pane folders.
+
+### Removed
+
+- `koh rsh`, `koh run`, `jobs`, `logs`, `kill`, `wait`, `koh fux`, `koh view-session` and
+  `--max-sessions`. Jobs are `koh exec host nohup …`; rsync and git go over ssh.
+- Exit code 124: nothing gives it.
+
 ## [0.19.4] — 2026-11-28
 
 The protocol is 0.19.0's (`koh/21`): clients and servers of 0.19.0 to 0.19.4 work together.

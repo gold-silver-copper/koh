@@ -1,6 +1,6 @@
 [package]
 name = "koh"
-version = "0.19.4"
+version = "0.20.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -13,8 +13,8 @@ categories = ["command-line-utilities", "network-programming"]
 include = ["/src/**", "/README.md", "/COPYING", "/SECURITY.md", "/docs/THREAT_MODEL.md"]
 
 [dependencies]
-fux = { git = "https://github.com/gold-silver-copper/fux", branch = "format-2" }
-fux-vt = { git = "https://github.com/gold-silver-copper/fux", branch = "format-2" }
+fux = "0.46.0"
+fux-vt = "0.21.0"
 fuxix = "0.13.0"
 iroh = "=1.3.0"
 postcard = { version = "=1.1.3", default-features = false, features = ["use-std"] }

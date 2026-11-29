@@ -33,6 +33,12 @@ pub struct DialOptions {
     pub relay: Option<RelayUrl>,
 }
 
+/// What puts a terminal back as koh found it, whatever a program left on: no link open, no paste,
+/// focus or mouse reports, no application keys, the terminal's own cursor shape and colour, the
+/// default pen, a shown cursor, autowrap, the main screen and its title. (The keyboard's flags are
+/// popped by what is still pushed, not here.)
+const LEAVING: &[u8] = b"\x1b]8;;\x1b\\\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b]112\x1b\\\x1b[m\x1b[?25h\x1b[?7h\x1b[?1049l\x1b[23;2t";
+
 /// What `koh connect` runs on the server: the program (none is the server's shell), and where;
 /// in the session of that name, if one is named.
 #[derive(Clone, Debug, Default)]
@@ -495,7 +501,7 @@ fn reset(pushed: &Pushed) -> Vec<u8> {
         0 => String::new(),
         n => format!("\x1b[<{n}u"),
     };
-    let leaving = String::from_utf8_lossy(fux::LEAVING).replace("\x1b[<u", "");
+    let leaving = String::from_utf8_lossy(LEAVING);
     let [main, alt] = pushed.on;
     let alt = if pushed.alt { pops(alt) } else { String::new() };
     format!("\x18\x1b\\\x1b[?2026l\x1b[r{alt}{leaving}{}", pops(main)).into_bytes()

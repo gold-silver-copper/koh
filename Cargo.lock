@@ -745,18 +745,11 @@ dependencies = [
 [[package]]
 name = "fux"
 version = "0.45.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6abbd7357ff740a8491729dc8d86b1e52ae4f2bed66120fefd057d2d3abe2b1"
+source = "git+https://github.com/gold-silver-copper/fux?branch=format-2#609e56a7e22b3cdc12edba033867d8f929015ca2"
 dependencies = [
- "fux-vt 0.20.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "fuxix",
+ "fux-vt",
+ "fuxix 0.13.0 (git+https://github.com/gold-silver-copper/fux?branch=format-2)",
 ]
-
-[[package]]
-name = "fux-vt"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d945717c5b69d719b73ba95cf4b97e307fdc0a89a8b08a8366f4444dc13e8115"
 
 [[package]]
 name = "fux-vt"
@@ -768,6 +761,11 @@ name = "fuxix"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6573134ccab5b238816f4985de4f66f2f731047a645f3958a6379b0cce0f1ed"
+
+[[package]]
+name = "fuxix"
+version = "0.13.0"
+source = "git+https://github.com/gold-silver-copper/fux?branch=format-2#609e56a7e22b3cdc12edba033867d8f929015ca2"
 
 [[package]]
 name = "generator"
@@ -1443,8 +1441,8 @@ name = "koh"
 version = "0.19.4"
 dependencies = [
  "fux",
- "fux-vt 0.20.1 (git+https://github.com/gold-silver-copper/fux?branch=format-2)",
- "fuxix",
+ "fux-vt",
+ "fuxix 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "iroh",
  "postcard",
  "serde",

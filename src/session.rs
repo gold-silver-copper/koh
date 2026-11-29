@@ -497,26 +497,36 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
     shared.lock().outs.remove(&id);
 }
 
-/// The screen as the emulator has it, for a terminal that has another: the main screen's rows
-/// with their colours and, over them, the alternate screen's if the program is on it; then the
-/// input modes the program set, and the cursor.
+/// The screen as the emulator has it, for a terminal on either screen and in what modes a
+/// program may have left it: the main screen's rows with their colours and its saved cursor;
+/// then, if the program is on the alternate screen, its rows and saved cursor over them. Then
+/// what decides what the next bytes do: the input modes the program set, the scroll region,
+/// the cursor (a wrap that waits too: the last character is written again), the pen, and
+/// whether the cursor is shown.
 fn redraw(term: &Term) -> Vec<u8> {
     let shown = term.shown();
-    let mut out = String::from("\x1b[m\x1b[r\x1b[H\x1b[2J");
-    let rows = |out: &mut String, alt| {
+    let mut out = String::from("\x1b[?1049l\x1b[m\x1b[r\x1b[H\x1b[2J");
+    let paint = |out: &mut String, alt| {
         let styled = fux_vt::files::render(term, alt).map(|files| files.styled);
         for (row, line) in styled.unwrap_or_default().lines().enumerate() {
             let _ = write!(out, "\x1b[{};1H{line}", row + 1);
         }
+        // (Saved as a program saves it: where, and with what pen. Mode 1049 saves it so too.)
+        let saved = term.saved(alt);
+        let _ = write!(out, "\x1b[{};{}H", saved.row + 1, saved.col + 1);
+        saved.style().sgr(out);
+        out.push_str("\x1b7");
     };
-    rows(&mut out, false);
+    paint(&mut out, false);
     if shown.is_alt() {
-        out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
-        rows(&mut out, true);
+        // (With the pen saved, as a program has it; its rows are painted from none.)
+        out.push_str("\x1b[?1049h\x1b[m\x1b[2J");
+        paint(&mut out, true);
     }
     let on = |set: bool| if set { 'h' } else { 'l' };
     for (mode, set) in [
         (1, shown.app_cursor),
+        (7, shown.autowrap()),
         (2004, shown.paste),
         (1004, shown.focus),
         (1006, shown.mouse_sgr),
@@ -528,13 +538,26 @@ fn redraw(term: &Term) -> Vec<u8> {
         let _ = write!(out, "\x1b[?{}h", shown.mouse);
     }
     out.push_str(if shown.app_keypad { "\x1b=" } else { "\x1b>" });
+    let (top, bottom) = term.margins();
+    let _ = write!(out, "\x1b[{};{}r", top + 1, bottom + 1);
     let cursor = shown.cursor;
-    let _ = write!(
-        out,
-        "\x1b[{};{}H\x1b[?25{}",
-        cursor.row + 1,
-        cursor.col + 1,
-        on(shown.cursor_shown)
-    );
+    let at = |col| shown.cell_at(cursor.row, col).map(|cell| (col, cell));
+    // (Of a wide character, its first half.)
+    let last = at(cursor.col).and_then(|(col, cell)| match cell.ch {
+        '\0' => at(col.checked_sub(1)?),
+        _ => Some((col, cell)),
+    });
+    match last.filter(|_| cursor.waits_to_wrap()) {
+        Some((col, cell)) => {
+            let _ = write!(out, "\x1b[{};{}H", cursor.row + 1, col + 1);
+            cell.style.sgr(&mut out);
+            out.extend(cell.chars());
+        }
+        None => {
+            let _ = write!(out, "\x1b[{};{}H", cursor.row + 1, cursor.col + 1);
+        }
+    }
+    cursor.style().sgr(&mut out);
+    let _ = write!(out, "\x1b[?25{}", on(shown.cursor_shown));
     out.into_bytes()
 }

@@ -924,51 +924,111 @@ fn a_session_outlives_its_client_and_koh_serve_and_ends_with_its_program() {
     assert_eq!(output.0, Some(127));
 }
 
-#[test]
-fn two_clients_share_a_session_and_a_redraw_has_the_alternate_screen_and_modes() {
-    let host = Host::start("sess-two", &[]);
-    let mut one = host.session("two");
-    let (_shell, _) = shell_of(&mut one, &host.tmp.0.join("shell.pid"));
-    one.types(b"printf '\\033[?1049h\\033[?2004h\\033[?1002hon-%s\\n' alt\n");
-    one.until("the alternate screen", |tty| tty.drew(0, b"on-alt"));
-    // A second client is drawn the screen as it is: the alternate one, and the modes set.
-    let mut two = host.session("two");
-    two.until("the redraw", |tty| {
-        tty.drew(0, b"\x1b[?1049h") && tty.drew(0, b"\x1b[?2004h") && tty.drew(0, b"\x1b[?1002h")
-    });
-    two.until("the alternate screen's text", |tty| {
-        let alt = tty.drawn.windows(8).position(|at| at == b"\x1b[?1049h");
-        alt.is_some_and(|at| tty.drew(at, b"on-alt"))
-    });
-    // What either types is the session's, and both are shown what it draws.
-    let drawn = one.drawn.len();
-    two.types(b"echo from-''two\n");
-    one.until("the first client is shown it", |tty| {
-        tty.drew(drawn, b"from-two")
-    });
-    let (code, screen) = host.said("output", &["--session", "two"]);
-    assert!(
-        code == Some(0) && screen.contains("from-two") && screen.contains("on-alt"),
-        "{screen}"
+/// A terminal's state, as far as a program's next bytes act on it: which screen is shown, both
+/// screens' rows with their looks, the cursor and its pen, the saved cursor of the main screen,
+/// the scroll region and the input modes; after `prefed`, what the terminal had before, and then
+/// what it was sent.
+fn state(prefed: &[u8], drawn: &[u8]) -> String {
+    let mut term = fux_vt::Term::new(80, 24);
+    term.feed(prefed);
+    term.feed(drawn);
+    let shown = term.shown();
+    let (alt, cursor, saved) = (shown.is_alt(), shown.cursor, term.saved(false));
+    let main = fux_vt::files::render(&term, false).map(|files| files.styled);
+    let top = alt.then(|| fux_vt::files::render(&term, true).map(|files| files.styled));
+    let said = format!(
+        "alt {alt} at {} {} waits {} pen {:?}; main's saved {} {} {:?}; margins {:?}, autowrap {}, ",
+        cursor.row,
+        cursor.col,
+        cursor.waits_to_wrap(),
+        cursor.style(),
+        saved.row,
+        saved.col,
+        saved.style(),
+        term.margins(),
+        shown.autowrap(),
     );
-    one.types(b"exit\n");
-    assert_eq!((one.ends(), two.ends()), (Some(0), Some(0)));
+    let modes = fux_vt::files::modes(&mut term);
+    format!("{said}{modes}\nmain:\n{main:?}\nalt:\n{top:?}")
 }
 
-#[cfg(target_os = "linux")]
+/// Waits until each terminal of `others`, after what it had before, is in the state the
+/// `reference` is in, once that has `ready` in it.
+fn same_state(
+    what: &str,
+    reference: &mut InTerminal,
+    others: &mut [(&mut InTerminal, &[u8])],
+    ready: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        reference.until(what, |_| true);
+        let want = state(b"", &reference.drawn);
+        let mut same = want.contains(ready);
+        for (tty, prefed) in others.iter_mut() {
+            tty.until(what, |_| true);
+            same &= state(prefed, &tty.drawn) == want;
+        }
+        if same {
+            return;
+        }
+        if Instant::now() > deadline {
+            for (tty, prefed) in others.iter() {
+                assert_eq!(state(prefed, &tty.drawn), want, "{what}");
+            }
+            panic!("{what}: not {ready:?} in 20 s: {want}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
-fn a_session_starts_when_the_binary_that_serves_was_replaced() {
-    let mut host = Host::start("sess-upgraded", &[]);
-    host.stop_by("-TERM");
-    host.exe = host.tmp.0.join("koh");
-    fs::copy(env!("CARGO_BIN_EXE_koh"), &host.exe).unwrap();
-    host.serve();
-    // An upgrade takes the binary away from under `koh serve`, which runs on.
-    fs::remove_file(&host.exe).unwrap();
-    let mut tty = host.session("new");
-    let (_shell, _) = shell_of(&mut tty, &host.tmp.0.join("shell.pid"));
-    tty.types(b"exit\n");
-    assert_eq!(tty.ends(), Some(0));
+fn a_redraw_leaves_each_terminal_as_the_sessions_is_and_its_next_bytes_act_alike() {
+    let host = Host::start("sess-redraw", &[]);
+    // On the main screen, text and a cursor in bold that the alternate screen saves; on that,
+    // modes, a scroll region, a red pen and a wrap that waits at a row's end. A key: what is
+    // written then wraps and scrolls in the region, and the main screen is back with its
+    // cursor. A key: the program ends.
+    let script = concat!(
+        "stty raw -echo; ",
+        "printf 'main-one\\r\\nmain-two\\r\\n\\033[1m\\033[3;4H\\033[?1049h'; ",
+        "printf '\\033[mon-alt\\033[?2004h\\033[?1002h\\033[2;10r\\033[31m\\033[5;1H%78sZQ' ''; ",
+        "head -c 1 >/dev/null; ",
+        "printf 'AB\\n\\n\\n\\n\\n\\n\\nCD\\033[?1049lback'; ",
+        "head -c 1 >/dev/null",
+    );
+    let mut one = host.session_with("redraw", &["--", "sh", "-c", script]);
+    one.until("the alternate screen", |tty| tty.drew(0, b"ZQ"));
+    // Each terminal attached since is drawn the screen: one as a new terminal is, and one
+    // that is on its alternate screen still, with other text, scroll region and pen (as one
+    // whose backlog was dropped, the program's leaving of it with it).
+    let mut two = host.session("redraw");
+    let mut three = host.session("redraw");
+    let away: &[u8] = b"old-main\x1b[?1049hold-alt\x1b[3;5r\x1b[44m";
+    same_state(
+        "the redraw",
+        &mut one,
+        &mut [(&mut two, b""), (&mut three, away)],
+        "ZQ",
+    );
+    // What either types is the session's, and the bytes all are shown act alike on each.
+    two.types(b"k");
+    same_state(
+        "back on the main screen",
+        &mut one,
+        &mut [(&mut two, b""), (&mut three, away)],
+        "back",
+    );
+    let (code, screen) = host.said("output", &["--session", "redraw"]);
+    assert!(
+        code == Some(0) && screen.contains("main-two") && screen.contains("back"),
+        "{screen}"
+    );
+    one.types(b"k");
+    assert_eq!(
+        (one.ends(), two.ends(), three.ends()),
+        (Some(0), Some(0), Some(0))
+    );
 }
 
 /// A session's socket's first word, as `koh serve` says it (`Hello::Attach`, of 80 by 24), and

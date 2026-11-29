@@ -1,6 +1,6 @@
 [package]
 name = "koh"
-version = "0.19.3"
+version = "0.19.4"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -13,8 +13,8 @@ categories = ["command-line-utilities", "network-programming"]
 include = ["/src/**", "/README.md", "/COPYING", "/SECURITY.md", "/docs/THREAT_MODEL.md"]
 
 [dependencies]
-fux = "0.45.0"
-# (fux's own reader of a colour: the same crate fux 0.45.0 has, and no other in the lockfile.)
+fux = "0.45.2"
+# (fux's own reader of a colour: the same crate fux 0.45.2 has, and no other in the lockfile.)
 fux-vt = "0.20.1"
 fuxix = "0.13.0"
 iroh = "=1.3.0"

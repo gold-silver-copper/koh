@@ -169,14 +169,24 @@ impl Client {
 
     pub async fn request(&self, req: &Request) -> Result<(SendStream, RecvStream)> {
         let bytes = encode(req, MAX_CTRL).map_err(|e| KohError::usage(e.message))?;
-        let (mut send, mut recv) = open_authed_stream(&self.conn, &self.secret).await?;
-        send_frame(&mut send, &bytes)
+        let (send, mut recv) = open_authed_stream(&self.conn, &self.secret).await?;
+        // (A request let go of before its answer is reset: an exec's command takes no end of input.)
+        let mut sending = Unfinished(Some(send));
+        let send = sending
+            .0
+            .as_mut()
+            .ok_or_else(|| KohError::failed("no stream"))?;
+        send_frame(send, &bytes)
             .await
             .map_err(|e| close_error(&self.conn).unwrap_or(e))?;
         let reply: Reply = recv_msg(&mut recv, MAX_CTRL)
             .await
             .map_err(|e| map_conn_err(&self.conn, e.message))?;
         reply.into_result()?;
+        let send = sending
+            .0
+            .take()
+            .ok_or_else(|| KohError::failed("no stream"))?;
         Ok((send, recv))
     }
 
@@ -208,32 +218,45 @@ impl Client {
             }
         };
         let run = async {
-            let (mut send, mut recv) =
+            let (send, mut recv) =
                 self.request(&Request::Exec { argv, cwd })
                     .await
                     .map_err(|e| match e.code {
                         Exit::UNREACHABLE => lost(e.message),
                         _ => e,
                     })?;
+            // (A stream let go of unfinished ends as a reset, not as the end of the input: a
+            // command whose client was stopped mid-way, even before this task first ran, does
+            // not take a part for the whole.)
+            let mut input = Unfinished(Some(send));
             let mut stdin_task = tokio::task::JoinSet::new();
             stdin_task.spawn(async move {
+                let Some(send) = input.0.as_mut() else { return };
                 if !std::io::stdin().is_terminal() {
                     let mut buf = vec![0u8; 32 << 10];
-                    while let Ok((Ok(n @ 1..), b)) = tokio::task::spawn_blocking(move || {
-                        let n = io_wait(&mut std::io::stdin().lock(), fuxix::POLLIN, |s| {
-                            s.read(&mut buf)
-                        });
-                        (n, buf)
-                    })
-                    .await
-                    {
-                        buf = b;
-                        let slice = buf.get(..n).unwrap_or_default();
-                        if send.write_all(slice).await.is_err() {
-                            return;
+                    loop {
+                        let read = tokio::task::spawn_blocking(move || {
+                            let n = io_wait(&mut std::io::stdin().lock(), fuxix::POLLIN, |s| {
+                                s.read(&mut buf)
+                            });
+                            (n, buf)
+                        })
+                        .await;
+                        match read {
+                            Ok((Ok(0), _)) => break,
+                            Ok((Ok(n), b)) => {
+                                buf = b;
+                                let slice = buf.get(..n).unwrap_or_default();
+                                if send.write_all(slice).await.is_err() {
+                                    return;
+                                }
+                            }
+                            _ => return,
                         }
                     }
                 }
+                let _ = send.finish();
+                drop(input.0.take());
             });
             loop {
                 let (is_out, b) = match recv_msg_opt::<ExecServerMsg>(&mut recv, MAX_CHUNK).await {
@@ -1119,6 +1142,17 @@ pub fn parse_signal(s: &str) -> Result<i32> {
         "KILL" => Ok(9),
         "TERM" => Ok(15),
         _ => Err(KohError::usage(format!("unknown signal {s:?}"))),
+    }
+}
+
+/// A command's input stream that is reset when it is let go of before it was finished.
+struct Unfinished(Option<SendStream>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(send) = &mut self.0 {
+            let _ = send.reset(0u32.into());
+        }
     }
 }
 

@@ -129,9 +129,8 @@ impl Marks {
 }
 
 /// The pane's text and what to add to a line number of `marks` to have the number, from 0, of
-/// that line in it: `history.1`, `history` and the main screen, without the blank rows at its
-/// end and with each row that goes on from the row above joined to it, as `main/lines` says
-/// (fux's `keys/.text`).
+/// that line in it: `history.1`, `history` and the main screen, with each row that goes on
+/// from the row above joined to it, as `main/lines` says.
 fn text(dir: &Path) -> (Vec<u8>, i64) {
     let read = |name: &str| read(dir, name).unwrap_or_default();
     let lines = String::from_utf8_lossy(&read("main/lines")).into_owned();
@@ -151,12 +150,8 @@ fn text(dir: &Path) -> (Vec<u8>, i64) {
     }
     let before = text.iter().filter(|byte| **byte == b'\n').count();
     let screen = read("main/screen");
-    let rows: Vec<&[u8]> = screen.split(|byte| *byte == b'\n').collect();
-    let shown = rows
-        .iter()
-        .rposition(|row| !row.is_empty())
-        .map_or(0, |last| last + 1);
-    for (row, bytes) in rows.iter().take(shown).enumerate() {
+    let screen = screen.strip_suffix(b"\n").unwrap_or(&screen);
+    for (row, bytes) in screen.split(|byte| *byte == b'\n').enumerate() {
         if row > 0 && !on.contains(&row) {
             text.push(b'\n');
         }
@@ -172,7 +167,7 @@ fn text(dir: &Path) -> (Vec<u8>, i64) {
 }
 
 /// What a command printed: the pane's text from its `output` mark to its `end` mark, by their
-/// lines and bytes, as fux's own key for it cuts (`C-b C`), and a line break after a last line
+/// lines and bytes, trailing blank lines kept (fux's key `C-b C` drops them), and a line break after a last line
 /// that has none. A mark on a line older than the files is at their first byte.
 fn printed((from, to): (Place, Place), dir: &Path) -> Vec<u8> {
     let (text, add) = text(dir);
@@ -324,10 +319,15 @@ mod tests {
                 format!("{marks}11 0 output\n"),
                 Some("first\nsecond\nlast, no line end\n"),
             ),
-            // A mark past its line's end is at its end, and one past the text at the text's.
+            // Blank lines at the end of a command's output (before a prompt is drawn) are kept;
+            // a mark past its line's end is at its end, and one past the text at the text's.
+            (
+                "8 0 output\n12 0 end 0\n".into(),
+                Some("first\nsecond\nlast, no line end$ \n\n"),
+            ),
             (
                 "8 99 output\n70 0 end\n".into(),
-                Some("\nsecond\nlast, no line end$ \n"),
+                Some("\nsecond\nlast, no line end$ \n\n\n"),
             ),
             // A line older than the files is their first byte; a command wholly older has
             // nothing left, and a shell that marks nothing has no last command.

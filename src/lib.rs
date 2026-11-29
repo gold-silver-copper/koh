@@ -116,11 +116,3 @@ pub fn is_safe_name(name: &str) -> bool {
         && !name.contains('\\')
         && !name.chars().any(|c| c.is_control() || c.is_whitespace())
 }
-
-/// Atomically writes `data` to `path` via a sibling `.new` temp file + rename.
-pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{name}.new"));
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(tmp, path)
-}

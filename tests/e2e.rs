@@ -3655,3 +3655,101 @@ fn job_logs_follow_ends_when_leftover_child_keeps_writing() {
     assert!(!out.join().unwrap().is_empty());
     assert_eq!(st.code(), Some(3));
 }
+
+#[tokio::test]
+async fn exec_stdin_reset_hangs_up_remote_command_without_false_eof() {
+    let door = Door::open("exec-stdin-reset", ServeOptions::default()).await;
+    let client = door.client().await;
+    let marker = door.tmp.0.join("completed_after_eof");
+    // (Deaf to the hangup, so only the kill after it ends `cat`: a stdin closed before that is
+    // an end of input it takes, and the marker is made.)
+    // It says so once it is deaf, and the reset comes after that.
+    let script = format!(
+        "trap '' HUP; echo deaf; cat > /dev/null; : > '{}'",
+        marker.display()
+    );
+    let argv = ["/bin/sh", "-c", &script].map(String::from).to_vec();
+    let (mut send, mut recv) = client
+        .request(&Request::Exec { argv, cwd: None })
+        .await
+        .unwrap();
+    let said = koh::proto::recv_msg_opt::<koh::proto::ExecServerMsg>(&mut recv, MAX_CHUNK).await;
+    assert!(
+        matches!(&said, Ok(Some(koh::proto::ExecServerMsg::Stdout(b))) if b == b"deaf\n"),
+        "{said:?}"
+    );
+    send.write_all(b"partial input").await.unwrap();
+    // Simulate a truncated stdin stream (link reset mid-transfer, not clean FIN): the remote
+    // command must be hung up instead of receiving a clean EOF and making the marker.
+    send.reset(0u32.into()).unwrap();
+    // (The stream ends once the command has been hung up, killed and reaped.)
+    let ended = async {
+        loop {
+            let msg =
+                koh::proto::recv_msg_opt::<koh::proto::ExecServerMsg>(&mut recv, MAX_CHUNK).await;
+            match msg {
+                Ok(Some(koh::proto::ExecServerMsg::Exit(code))) => {
+                    panic!("a reset stdin let the command exit {code}")
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), ended)
+        .await
+        .expect("the stream did not end");
+    assert!(
+        !marker.exists(),
+        "remote command saw clean EOF on reset stdin"
+    );
+    client.close().await;
+    door.shut().await;
+}
+
+#[test]
+fn output_last_and_the_recipes_last_keep_trailing_blank_lines() {
+    let host = Host::start("trailing-blanks", &[]);
+    let trailing = r"printf '\033[H\033[2J'; m C; printf 'A\r\n\r\n\r\n'; m 'D;0'";
+    let steps = [trailing];
+    let pane = host.session("tb", &marks_by_steps(&steps), "$");
+    let (_, help, _) = koh(&host.tmp.0, &["help-agents"]);
+    let script = host.tmp.0.join("sessions.sh");
+    fs::write(&script, &help[help.find("#!/bin/sh").unwrap()..]).unwrap();
+    stepped(&pane, 1);
+    until("the marked command ended", || {
+        host.asked("sessions", &[]).1.contains("\texit=0\t")
+    });
+    let (_, out_last, err) = host.asked("output", &["--session", "tb", "--last"]);
+    assert_eq!(out_last, "A\n\n\n", "{err}");
+    let recipe_last = Command::new("sh")
+        .arg(&script)
+        .args(["last", pane.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&recipe_last.stdout), "A\n\n\n");
+}
+
+#[test]
+fn serve_refuses_shared_default_state_dir_in_tmpdir() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = TempDir::new("shared-state");
+    let key = new_key(&tmp, "client.key");
+    let mine = fs::metadata(&tmp.0).unwrap().uid();
+    let precreated = tmp.0.join(format!("koh-{mine}"));
+    fs::create_dir_all(&precreated).unwrap();
+    fs::set_permissions(&precreated, fs::Permissions::from_mode(0o777)).unwrap();
+    // (Bounded: a serve that takes the folder serves on, and is the failure.)
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_koh"))
+        .args(["serve", "--direct", "127.0.0.1:0", "--no-relay", "--allow"])
+        .arg(key.public().to_string())
+        .env("KOH_CONFIG_DIR", tmp.0.join("served_cfg"))
+        .env("TMPDIR", &tmp.0)
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ended = wait_child(&mut serve, 20, "serve on a shared state directory");
+    assert_eq!(ended.code(), Some(i32::from(Exit::REFUSED.0)));
+}

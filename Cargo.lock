@@ -761,7 +761,7 @@ checksum = "d945717c5b69d719b73ba95cf4b97e307fdc0a89a8b08a8366f4444dc13e8115"
 [[package]]
 name = "fux-vt"
 version = "0.20.1"
-source = "git+https://github.com/gold-silver-copper/fux?branch=vt-getters#b5173db6adda85d524b22c910274459170756852"
+source = "git+https://github.com/gold-silver-copper/fux?branch=format-2#946233a64302e7ea0a8db873cd15e82ae35be7fe"
 
 [[package]]
 name = "fuxix"
@@ -1443,7 +1443,7 @@ name = "koh"
 version = "0.19.4"
 dependencies = [
  "fux",
- "fux-vt 0.20.1 (git+https://github.com/gold-silver-copper/fux?branch=vt-getters)",
+ "fux-vt 0.20.1 (git+https://github.com/gold-silver-copper/fux?branch=format-2)",
  "fuxix",
  "iroh",
  "postcard",

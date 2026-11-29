@@ -745,7 +745,7 @@ dependencies = [
 [[package]]
 name = "fux"
 version = "0.46.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=feat%2Fview-pane-on-and-hardening#2c42a9f82ce096cb545c71f34cdcd5d641041380"
+source = "git+https://github.com/gold-silver-copper/fux?branch=feat%2Fview-pane-on-and-hardening#667d4807cbe5659457c25d9ba404dcd8c0f46d2b"
 dependencies = [
  "fux-vt",
  "fuxix",
@@ -754,12 +754,12 @@ dependencies = [
 [[package]]
 name = "fux-vt"
 version = "0.20.1"
-source = "git+https://github.com/gold-silver-copper/fux?branch=feat%2Fview-pane-on-and-hardening#2c42a9f82ce096cb545c71f34cdcd5d641041380"
+source = "git+https://github.com/gold-silver-copper/fux?branch=feat%2Fview-pane-on-and-hardening#667d4807cbe5659457c25d9ba404dcd8c0f46d2b"
 
 [[package]]
 name = "fuxix"
 version = "0.13.1"
-source = "git+https://github.com/gold-silver-copper/fux?branch=feat%2Fview-pane-on-and-hardening#2c42a9f82ce096cb545c71f34cdcd5d641041380"
+source = "git+https://github.com/gold-silver-copper/fux?branch=feat%2Fview-pane-on-and-hardening#667d4807cbe5659457c25d9ba404dcd8c0f46d2b"
 
 [[package]]
 name = "generator"

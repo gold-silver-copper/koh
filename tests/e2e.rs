@@ -960,7 +960,7 @@ fn koh_connect_in_a_terminal_has_its_keys_and_ends_when_the_program_does() {
 }
 
 #[test]
-fn viewer_reconnects_after_serve_restarts_and_a_killed_server_leaves_no_viewer() {
+fn viewer_reconnects_after_serve_restarts_and_after_the_server_is_killed() {
     let mut host = Host::start("view-restart", &[]);
     let mut tty = host.attach(&["--session", "s"], &[]);
     let pane = host.pane("s");
@@ -1228,7 +1228,7 @@ async fn sessions_are_capped_and_the_oldest_ended_one_makes_room() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_attach_ends_with_its_stream_and_its_viewer_is_gone_before_its_folder() {
+async fn an_attach_ends_with_its_stream_and_its_viewer_before_its_seat() {
     let host = Host::start("ends", &[]);
     let client = host.client().await;
     // A client that stops reading its stream and keeps its connection, under a program that
@@ -3625,27 +3625,42 @@ async fn exec_stdin_reset_hangs_up_remote_command_without_false_eof() {
     let marker = door.tmp.0.join("completed_after_eof");
     // (Deaf to the hangup, so only the kill after it ends `cat`: a stdin closed before that is
     // an end of input it takes, and the marker is made.)
-    let script = format!("trap '' HUP; cat > /dev/null; : > '{}'", marker.display());
+    // It says so once it is deaf, and the reset comes after that.
+    let script = format!(
+        "trap '' HUP; echo deaf; cat > /dev/null; : > '{}'",
+        marker.display()
+    );
     let argv = ["/bin/sh", "-c", &script].map(String::from).to_vec();
     let (mut send, mut recv) = client
         .request(&Request::Exec { argv, cwd: None })
         .await
         .unwrap();
+    let said = koh::proto::recv_msg_opt::<koh::proto::ExecServerMsg>(&mut recv, MAX_CHUNK).await;
+    assert!(
+        matches!(&said, Ok(Some(koh::proto::ExecServerMsg::Stdout(b))) if b == b"deaf\n"),
+        "{said:?}"
+    );
     send.write_all(b"partial input").await.unwrap();
     // Simulate a truncated stdin stream (link reset mid-transfer, not clean FIN): the remote
-    // command must be hung up instead of receiving a clean EOF and running `&& : > marker`.
+    // command must be hung up instead of receiving a clean EOF and making the marker.
     send.reset(0u32.into()).unwrap();
     // (The stream ends once the command has been hung up, killed and reaped.)
-    loop {
-        let msg = koh::proto::recv_msg_opt::<koh::proto::ExecServerMsg>(&mut recv, MAX_CHUNK).await;
-        match msg {
-            Ok(Some(koh::proto::ExecServerMsg::Exit(code))) => {
-                panic!("a reset stdin let the command exit {code}")
+    let ended = async {
+        loop {
+            let msg =
+                koh::proto::recv_msg_opt::<koh::proto::ExecServerMsg>(&mut recv, MAX_CHUNK).await;
+            match msg {
+                Ok(Some(koh::proto::ExecServerMsg::Exit(code))) => {
+                    panic!("a reset stdin let the command exit {code}")
+                }
+                Ok(Some(_)) => {}
+                _ => break,
             }
-            Ok(Some(_)) => {}
-            _ => break,
         }
-    }
+    };
+    tokio::time::timeout(Duration::from_secs(20), ended)
+        .await
+        .expect("the stream did not end");
     assert!(
         !marker.exists(),
         "remote command saw clean EOF on reset stdin"
@@ -3655,7 +3670,7 @@ async fn exec_stdin_reset_hangs_up_remote_command_without_false_eof() {
 }
 
 #[test]
-fn output_last_and_wait_preserve_trailing_blank_lines() {
+fn output_last_and_the_recipes_last_keep_trailing_blank_lines() {
     let host = Host::start("trailing-blanks", &[]);
     let trailing = r"printf '\033[H\033[2J'; m C; printf 'A\r\n\r\n\r\n'; m 'D;0'";
     let steps = [trailing];
@@ -3686,18 +3701,17 @@ fn serve_refuses_shared_default_state_dir_in_tmpdir() {
     let precreated = tmp.0.join(format!("koh-{mine}"));
     fs::create_dir_all(&precreated).unwrap();
     fs::set_permissions(&precreated, fs::Permissions::from_mode(0o777)).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_koh"))
+    // (Bounded: a serve that takes the folder serves on, and is the failure.)
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_koh"))
         .args(["serve", "--direct", "127.0.0.1:0", "--no-relay", "--allow"])
         .arg(key.public().to_string())
         .env("KOH_CONFIG_DIR", tmp.0.join("served_cfg"))
         .env("TMPDIR", &tmp.0)
         .env_remove("XDG_RUNTIME_DIR")
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
         .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(i32::from(Exit::REFUSED.0)),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let ended = wait_child(&mut serve, 20, "serve on a shared state directory");
+    assert_eq!(ended.code(), Some(i32::from(Exit::REFUSED.0)));
 }

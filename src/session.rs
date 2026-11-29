@@ -579,22 +579,18 @@ impl Sessions {
             // What was typed is the viewer's to pass on to the session before it leaves:
             // closing `writes` ends `input`, and `view_pane_on` drains it and leaves on its
             // own, while anything it draws meanwhile is discarded so its writer never stalls.
-            // A deaf pane gets a second before `quit` ends the viewer anyway, and a newer
-            // attach of this client none.
+            // A deaf pane gets a second before it is told to leave anyway, and a newer attach
+            // of this client none.
             let drained = async { while frames_rx.recv().await.is_some() {} };
-            let drained = tokio::select! {
-                drained = tokio::time::timeout(Duration::from_secs(1), drained) => drained.is_ok(),
-                _ = stopped.changed() => false,
-            };
-            if !drained {
-                let _ = ctl.write_all(b"quit\n").await;
+            tokio::select! {
+                _ = tokio::time::timeout(Duration::from_secs(1), drained) => {}
+                _ = stopped.changed() => {}
             }
-        } else if !left {
-            let _ = ctl.write_all(b"quit\n").await;
         }
+        // (A viewer whose `ctl` is closed leaves: it is its `quit`, where it has not left already.)
+        drop(ctl);
         drop(frames_rx);
         let ok = done_rx.await.unwrap_or(false);
-        drop(ctl);
         // The last word, where the viewer left of itself: how the session ended, or 0 if it
         // runs on and the viewer was told to leave. (One that failed says nothing: the client
         // comes again.)

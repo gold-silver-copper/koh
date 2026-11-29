@@ -215,11 +215,12 @@ impl Client {
                         Exit::UNREACHABLE => lost(e.message),
                         _ => e,
                     })?;
+            // (A stream let go of unfinished ends as a reset, not as the end of the input: a
+            // command whose client was stopped mid-way, even before this task first ran, does
+            // not take a part for the whole.)
+            let mut input = Unfinished(Some(send));
             let mut stdin_task = tokio::task::JoinSet::new();
             stdin_task.spawn(async move {
-                // (A stream let go of unfinished ends as a reset, not as the end of the input:
-                // a command whose client was stopped mid-way does not take a part for the whole.)
-                let mut input = Unfinished(Some(send));
                 let Some(send) = input.0.as_mut() else { return };
                 if !std::io::stdin().is_terminal() {
                     let mut buf = vec![0u8; 32 << 10];
@@ -245,7 +246,7 @@ impl Client {
                     }
                 }
                 let _ = send.finish();
-                input.0 = None;
+                drop(input.0.take());
             });
             loop {
                 let (is_out, b) = match recv_msg_opt::<ExecServerMsg>(&mut recv, MAX_CHUNK).await {

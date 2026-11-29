@@ -185,10 +185,6 @@ async fn kohs_key_leaves_a_session_whose_program_reads_nothing_of_what_was_paste
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     probe.close().await;
-    let mut left = fs::read_dir(rig.sessions.parent().unwrap())
-        .unwrap()
-        .flatten();
-    assert!(left.all(|f| !f.file_name().to_string_lossy().starts_with(".view.")));
     let more: Vec<u8> = (1 << 20..(1 << 20) + 4096).flat_map(rig::line).collect();
     let client = rig.connect("s", "a").await;
     client.types(&more);

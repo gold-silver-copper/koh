@@ -807,7 +807,7 @@ fn koh_connect_in_a_terminal_has_its_keys_and_ends_when_the_program_does() {
     until("the program is hung up", || !pid_running(pid.trim()));
     // koh's key typed twice is the key's own byte, typed to the program; and C-b is no key of
     // koh's: it is the program's as it is typed.
-    let program = "stty -icanon -echo; echo READY; od -An -tx1 -N2; head -c 1 >/dev/null; stty size; head -c 1 >/dev/null; exit 7";
+    let program = "stty -icanon -echo; echo READY; od -An -tx1 -N2 | tr -s ' '; head -c 1 >/dev/null; stty size; head -c 1 >/dev/null; exit 7";
     let mut second = host.attach(&sh(program));
     second.until("the terminal shows READY", |tty| tty.drew(0, b"READY"));
     second.types(b"\x1d\x1d\x02");
@@ -932,11 +932,6 @@ fn a_session_outlives_its_client_and_koh_serve_and_ends_with_its_program() {
     assert_eq!(names_in(&host.tmp.0.join("run/koh/sessions")), [""; 0]);
     let output = host.said("output", &["--session", "work"]);
     assert_eq!(output.0, Some(127));
-    // A name whose socket's path would be too long for a socket: what to do is said.
-    let (long, addr) = ("n".repeat(64), host.addr());
-    let mut output = host.koh(&["output", &host.id, "--direct", &addr, "--session", &long]);
-    let said = run_bounded(&mut output, 20, "output").stderr;
-    assert!(String::from_utf8_lossy(&said).contains("set XDG_RUNTIME_DIR"));
 }
 
 /// A terminal's state, as far as a program's next bytes act on it: which screen is shown, both

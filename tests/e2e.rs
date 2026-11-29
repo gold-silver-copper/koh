@@ -1103,6 +1103,32 @@ fn reads_into(out: &Path) -> Vec<String> {
         .to_vec()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn koh_connect_lets_its_terminal_go_when_it_returns() {
+    let door = Door::open("lets-go", ServeOptions::default()).await;
+    let (tty, theirs) = InTerminal::pty();
+    let output = theirs.try_clone().unwrap();
+    let opts = koh::client::ConnectOptions {
+        argv: sh("exit 5"),
+        ..Default::default()
+    };
+    let ended = door.client().await.connect_terminal(opts, theirs, output);
+    assert_eq!(ended.await.unwrap(), 5);
+    // No thread of koh's has the terminal still: it is hung up, as a terminal nobody has is.
+    let mut drawn = [0; 4096];
+    let read = loop {
+        match (&tty).read(&mut drawn) {
+            Ok(1..) => {}
+            other => break other,
+        }
+    };
+    assert!(
+        !matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "{read:?}"
+    );
+    door.shut().await;
+}
+
 #[test]
 fn the_exit_code_is_the_programs() {
     let host = Host::start("code", &[]);

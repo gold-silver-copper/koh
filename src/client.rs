@@ -467,8 +467,11 @@ struct Console {
     /// The terminal itself: its size is asked of it, and its mode goes back when it is let go.
     raw: fuxix::Raw,
     tty: File,
-    /// What is typed, a read at a time; closed when the terminal is.
+    /// What is typed, a read at a time; closed when the terminal is. The thread that reads it
+    /// ends, and lets the terminal go, when what wakes it (`wake`) is let go of.
     typed: mpsc::Receiver<Vec<u8>>,
+    wake: Option<std::io::PipeWriter>,
+    reader: Option<std::thread::JoinHandle<()>>,
     /// What is written, a piece at a time; and the thread that writes it, until this is closed.
     out: Option<mpsc::Sender<Vec<u8>>>,
     writer: Option<std::thread::JoinHandle<()>>,
@@ -499,12 +502,22 @@ impl Console {
         let raw = tty.try_clone().and_then(|tty| fuxix::raw_mode(tty, b""));
         let raw = raw.map_err(terminal_error)?;
         let (keys, typed) = mpsc::channel(4);
+        let (woken, wake) = std::io::pipe().map_err(terminal_error)?;
         // (A terminal that takes nothing holds the writer, and not koh, which ends when it is
         // told to.)
         let (out, mut written) = mpsc::channel::<Vec<u8>>(1);
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             let (mut input, mut piece) = (input, [0; 4096]);
             loop {
+                let ready = [
+                    (input.as_fd(), fuxix::POLLIN),
+                    (woken.as_fd(), fuxix::POLLIN),
+                ];
+                match fuxix::wait(ready.map(|(fd, events)| (Some(fd), events)), -1) {
+                    Ok([0, 0]) => continue,
+                    Ok([_, 0]) => {}
+                    _ => break,
+                }
                 match input.read(&mut piece) {
                     Ok(n @ 1..) => {
                         let typed = piece.get(..n).unwrap_or_default().to_vec();
@@ -513,6 +526,7 @@ impl Console {
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     _ => break,
                 }
             }
@@ -528,6 +542,8 @@ impl Console {
             raw,
             tty,
             typed,
+            wake: Some(wake),
+            reader: Some(reader),
             out: Some(out),
             writer: Some(writer),
             drawn: false,
@@ -579,6 +595,12 @@ impl Console {
             tokio::time::sleep(Duration::from_millis(250)).await
         };
         tokio::select! { () = written => {}, () = bound => {} }
+        // (The reader is woken, and has the terminal no more: what is typed next is not koh's.)
+        self.wake = None;
+        self.typed.close();
+        if let Some(reader) = self.reader.take() {
+            let _ = tokio::task::spawn_blocking(move || reader.join()).await;
+        }
         drop(self.raw);
     }
 

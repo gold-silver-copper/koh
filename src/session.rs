@@ -90,8 +90,11 @@ fn socket(name: &str) -> Result<PathBuf> {
             "a session's name is one plain word: no `/`, space or control, at most 64 bytes",
         ));
     }
-    let path = dir()?.join(name);
-    // (With room for the name it is bound under first, `early`'s.)
+    short(dir()?.join(name))
+}
+
+/// `path`, if a socket can have it: and the name it is bound under first, `early`'s.
+fn short(path: PathBuf) -> Result<PathBuf> {
     if path.as_os_str().len() + 3 > SUN_PATH {
         return Err(KohError::failed(format!(
             "{}: too long for a Unix socket (at most {} bytes): set XDG_RUNTIME_DIR to a \
@@ -628,6 +631,14 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_sockets_path_too_long_for_one_says_what_to_do() {
+        let long = PathBuf::from("/x".repeat(SUN_PATH / 2));
+        let refused = short(long).unwrap_err().message;
+        assert!(refused.contains("set XDG_RUNTIME_DIR"), "{refused}");
+        assert!(short("/run/user/1/koh/sessions/a".into()).is_ok());
     }
 
     #[test]

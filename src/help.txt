@@ -1,7 +1,8 @@
-koh — peer-to-peer remote shell, headless jobs, and fux sessions over iroh QUIC.
+koh — peer-to-peer remote shell and remote terminals over iroh QUIC.
 
 SERVER is a saved name (`koh servers add NAME ID [--direct IP:PORT | --relay-url URL]`) or an
-endpoint id. Only `connect` needs a terminal. `koh help-agents` is this and recipes for scripts.
+endpoint id. Only `connect` needs a terminal. `koh help-agents` is this and recipes for jobs and
+sessions, which are fux's on the server.
 
 Keys & peers:
   koh id [client|server]                         print the client id the server should allow (or server)
@@ -9,7 +10,7 @@ Keys & peers:
   koh servers [add NAME ID [--direct IP:PORT | --relay-url URL] | rm NAME | rename OLD NEW]
   koh clients [add NAME ID | rm NAME | rename OLD NEW]  (lines with an extra field after ID are ignored)
   koh serve [--direct BIND] [--allow ID]... [--shell PROG] [--no-relay]
-            [--max-connections N] [--max-sessions N]   (1 to 65535, 64 each; past them a client exits 75)
+            [--max-connections N]   (1 to 65535, 64; past them a client exits 75)
 
 Raw commands (no PTY; separate stdout/stderr; stdin EOF; group hangup on disconnect):
   koh exec SERVER [-C DIR] -- PROG ARG...
@@ -20,60 +21,20 @@ Raw commands (no PTY; separate stdout/stderr; stdin EOF; group hangup on disconn
             tar -C src -cf - . | koh rsh box 'mkdir -p dst && tar -C dst -xf -'
             (only --key-file, --direct, --relay-url, -- before HOST; ssh flags like -l/-p/-o exit 2)
 
-Headless persistent jobs (terminal-less fux panes in STATE/fux/koh-jobs; survive koh serve restarts):
-  koh run SERVER [--name NAME] [-C DIR] -- PROG ARG...   prints the job's name
-  koh jobs SERVER [NAME]
-            a line a job: name, state (running, exited N, killed N, hungup, lost WHY, or ended
-            where nothing says how), age in seconds (`12s`), command
-  koh logs SERVER NAME [--tail N | --all] [-f|--follow]
-  koh wait SERVER NAME [--tail N] [--timeout SECS]          (a job; a session: below)
-            (wait and logs -f exit 1 with "that job was started anew" if NAME is restarted meanwhile)
-  koh kill SERVER NAME [--signal TERM|KILL|INT|HUP|1..31]
-
-Sessions (each a fux pane on the server, in koh's own fux session, kept by `koh hold`;
-`koh serve` prints the folder, and `koh fux view FOLDER` there shows them all as tabs):
-  koh connect SERVER [--session NAME | --new] [-C DIR] [-- PROG ARG...]
-            the session NAME, started if there is none; with no name the newest that lives,
-            or a new one (always with --new or a program). Leave with Ctrl-] . (Ctrl-] twice
-            types one): koh's one key. Every other key is the session's.
-            Ends with the session's program: its status, 128+N if signal N ended it, 1 if
-            nothing says how it ended. The session's viewer runs on the server, and this
-            terminal shows what it draws. While there is no link koh says so and dials again:
-            what is typed then is held (64 KiB), and Ctrl-] . leaves then too.
-  koh fux ...                                    fux itself, the one that reads koh's panes
-            (it and `koh hold` run on this machine, and ask no server)
-  koh sessions SERVER
-            a line a session as its folder on the server says it is, the oldest first: name,
-            attached or detached, what became of its program (as a job's state), busy while
-            a command runs or idle, the last command's exit code (`exit=N`, `exit=-` for
-            none), size (`80x24`), title
-            A line of `jobs` and of `sessions` is its fields with one tab between each, and
-            ends with LF, for scripts: the fields before the last are kept for good, in this
-            order, and the last (the command; the title) is the rest of the line, `$NF` to
-            `awk -F '\t'` (split on tabs, not on blanks: a state has a space, and a job with no
-            command or a session with no title still has its last field, empty). No field
-            holds a tab, a CR or an LF: koh prints a control character in any of them as `?`.
-            (U+2028 and U+2029 are no control characters and are printed as they are: split
-            records on LF alone, as awk does, not with Python's `splitlines()`.) So
-            `koh jobs SERVER | awk -F '\t' '$1 == "build" && $2 == "running"'` holds. A job's
-            exit status is in its state (`exited N`), or is `koh wait`'s; a session's folder
-            is the folder `koh serve` printed, then the session's name.
-  koh output SERVER --session NAME [--last]
-            the screen it shows; with --last what its last command printed, from where its
-            output began to where it ended (a line break is added to a last line without one)
-  koh wait SERVER --session NAME [--timeout SECS]
-            for the first command that ends there after it was asked (so ask before you type
-            the command): prints what that one printed and exits with its code. Or until the
-            session ends: its screen, and its program's status as `koh connect` gives it.
-            After SECS: the screen, and 124. Not with JOB or --tail, which are a job's.
-            (--last and wait go by a shell's marks of its prompts, OSC 133: `koh help-agents`
-            has the lines for bash, and nearly the same three as a script over the files.)
+A terminal (a PTY on the server; nothing is kept there):
+  koh connect SERVER [-C DIR] [-- PROG ARG...]
+            runs PROG, or the server's shell as a login shell, on a pty of this terminal's
+            size and TERM. Leave with Ctrl-] . (Ctrl-] twice types one): koh's one key. Every
+            other key is the program's. Ends with the program: its status, 128+N if signal N
+            ended it. Left, the program's group is hung up. While there is no link koh says
+            so and dials again, and then runs PROG again: what is typed meanwhile is held
+            (64 KiB) for the new run, and Ctrl-] . leaves then too.
+            `koh connect SERVER -- fux view` is a session that outlives the link: fux's.
 
 Global options: --key-file PATH, --direct IP:PORT, --relay-url URL
                 Errors go to stderr (`koh: ...`), and the exit code below says which kind.
 Exit codes: 0 ok, 1 failed (or write error), 2 usage, 3 unreachable, 4 refused, 75 busy,
             124 timeout, 126 cannot start, 127 not found, 128+N signal (141 broken pipe),
-            255 koh internal error (or exec/logs link lost / no exit status or end after connecting).
-            (`exec`, `rsh`, `wait`, `logs -f` and `connect` exit with the remote
-            command's exit status.)
+            255 koh internal error (or exec link lost / no exit status after connecting).
+            (`exec`, `rsh` and `connect` exit with the remote command's exit status.)
             `koh serve` exits 75 when another `koh serve` already holds its key.

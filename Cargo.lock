@@ -1438,12 +1438,8 @@ name = "koh"
 version = "0.19.4"
 dependencies = [
  "fux",
- "fux-vt",
  "fuxix",
  "iroh",
- "iroh-base",
- "n0-watcher",
- "noq-udp",
  "postcard",
  "serde",
  "tokio",

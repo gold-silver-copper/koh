@@ -1,10 +1,8 @@
-//! Client operations for koh: exec, headless jobs, and sessions. A session
-//! is shown by a viewer that runs on the server: `koh connect` writes what that draws to its
-//! terminal and sends what is typed there, and keeps nothing of the session here.
+//! Client operations for koh: exec, and `koh connect`, which runs a program on a pty of the
+//! server's: it writes what that draws to its terminal and sends what is typed there.
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::hash::{BuildHasher as _, RandomState};
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::net::SocketAddr;
 use std::os::fd::AsFd as _;
@@ -23,9 +21,8 @@ use crate::net::{
     view_transport_config,
 };
 use crate::proto::{
-    Attach, Attached, ExecServerMsg, JobInfo, LogMsg, MAX_CHUNK, MAX_CTRL, MAX_FRAME, Reply,
-    Request, SessionInfo, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, WaitResult, decode, encode,
-    recv_msg, recv_msg_opt, recv_pieces, send_frame, send_msg,
+    Connect, ExecServerMsg, MAX_CHUNK, MAX_CTRL, Reply, Request, VIEW_FRAME, ViewInput, ViewOutput,
+    ViewSize, encode, recv_msg, recv_msg_opt, send_frame, send_msg,
 };
 use crate::{Exit, KohError, Result};
 
@@ -36,12 +33,9 @@ pub struct DialOptions {
     pub relay: Option<RelayUrl>,
 }
 
-/// Which session `koh connect` asks for: one by its name, started if there is none of it; or
-/// with no name the newest that lives, or a new one (always, with `new` or a program).
+/// What `koh connect` runs on the server: the program (none is the server's shell), and where.
 #[derive(Clone, Debug, Default)]
 pub struct ConnectOptions {
-    pub session: Option<String>,
-    pub new: bool,
     pub argv: Vec<String>,
     pub cwd: Option<String>,
 }
@@ -85,15 +79,9 @@ fn write_wait(
     io_wait(&mut w, fuxix::POLLOUT, std::io::Write::flush)
 }
 
-/// A session's text as it was sent, in pieces: what of it is no UTF-8 is shown as U+FFFD.
-async fn text(recv: &mut RecvStream) -> Result<String> {
-    let text = recv_pieces(recv).await?;
-    Ok(String::from_utf8_lossy(&text).into_owned())
-}
-
 impl Client {
-    pub async fn connect(target: &str, opts: &DialOptions, waiting: bool) -> Result<Self> {
-        Self::connect_with(target, opts, transport_config(waiting)).await
+    pub async fn connect(target: &str, opts: &DialOptions) -> Result<Self> {
+        Self::connect_with(target, opts, transport_config(false)).await
     }
 
     pub async fn connect_view(target: &str, opts: &DialOptions) -> Result<Self> {
@@ -290,150 +278,29 @@ impl Client {
         }
     }
 
-    pub async fn run_job(
-        &self,
-        name: Option<String>,
-        argv: Vec<String>,
-        cwd: Option<String>,
-    ) -> Result<JobInfo> {
-        let (_, mut recv) = self.request(&Request::Run { name, argv, cwd }).await?;
-        recv_msg(&mut recv, MAX_CTRL).await
-    }
-
-    pub async fn jobs(&self, name: Option<String>) -> Result<Vec<JobInfo>> {
-        let (_, mut recv) = self.request(&Request::Jobs { name }).await?;
-        recv_msg(&mut recv, MAX_CTRL).await
-    }
-
-    /// Streams job logs directly to `out`. Returns `Ok(Some((state, exit, age_secs)))` from
-    /// `Done`, or `Ok(None)` if `out` hit `BrokenPipe` (caller exits 141). Other write/flush
-    /// errors exit 1; stream EOF without `Done` exits 255.
-    pub async fn logs_to(
-        &self,
-        name: String,
-        tail: Option<usize>,
-        all: bool,
-        follow: bool,
-        mut out: impl std::io::Write,
-    ) -> Result<Option<(String, Option<i32>, u64)>> {
-        let (_, mut recv) = self
-            .request(&Request::Logs {
-                name,
-                tail,
-                all,
-                follow,
-            })
-            .await?;
-        let fail = |e: std::io::Error| {
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
-                Ok(None)
-            } else {
-                Err(KohError::failed(format!("write: {e}")))
-            }
-        };
-        while let Some(msg) = recv_msg_opt::<LogMsg>(&mut recv, MAX_CHUNK).await? {
-            match msg {
-                LogMsg::Data(bytes) => {
-                    let wrote = out
-                        .write_all(&bytes)
-                        .and_then(|()| if follow { out.flush() } else { Ok(()) });
-                    if let Err(e) = wrote {
-                        let _ = recv.stop(0u32.into());
-                        return fail(e);
-                    }
-                }
-                LogMsg::Done {
-                    state,
-                    exit,
-                    age_secs,
-                } => {
-                    return match out.flush() {
-                        Ok(()) => Ok(Some((state, exit, age_secs))),
-                        Err(e) => fail(e),
-                    };
-                }
-            }
-        }
-        Err(KohError::internal("log stream ended without status"))
-    }
-
-    pub async fn kill_job(&self, name: String, signal: i32) -> Result<JobInfo> {
-        let (_, mut recv) = self.request(&Request::Kill { name, signal }).await?;
-        recv_msg(&mut recv, MAX_CTRL).await
-    }
-
-    pub async fn wait_job(
-        &self,
-        name: String,
-        tail: usize,
-        timeout_secs: Option<u64>,
-    ) -> Result<WaitResult> {
-        let (_, mut recv) = self
-            .request(&Request::WaitJob {
-                name,
-                tail,
-                timeout_secs,
-            })
-            .await?;
-        recv_msg(&mut recv, MAX_FRAME).await
-    }
-
-    /// The server's sessions, each as its folder there says it is.
-    pub async fn sessions(&self) -> Result<Vec<SessionInfo>> {
-        let (_, mut recv) = self.request(&Request::Sessions).await?;
-        decode(&recv_pieces(&mut recv).await?, usize::MAX)
-    }
-
-    /// What a session shows, or with `last` what its last command printed.
-    pub async fn output(&self, session: String, last: bool) -> Result<String> {
-        let (_, mut recv) = self.request(&Request::Output { session, last }).await?;
-        text(&mut recv).await
-    }
-
-    /// Waits until one more command of the session's shell has ended, or the session has.
-    pub async fn wait_session(
-        &self,
-        session: String,
-        timeout_secs: Option<u64>,
-    ) -> Result<WaitResult> {
-        let asked = Request::WaitSession {
-            session,
-            timeout_secs,
-        };
-        let (_, mut recv) = self.request(&asked).await?;
-        let mut waited: WaitResult = recv_msg(&mut recv, MAX_CTRL).await?;
-        waited.tail = text(&mut recv).await?;
-        Ok(waited)
-    }
-
-    /// One attach: the request and the server's answer to it. What goes wrong is said with
+    /// One run: the request and the server's answer to it. What goes wrong is said with
     /// whether it is the last word (the server's refusal, or its refusal of this key) or a
     /// link that is not there, to be tried again.
-    async fn attach(&self, asks: &Attach) -> Attaching {
+    async fn attach(&self, asks: &Connect) -> Attaching {
         let asked = async {
             let (mut send, mut recv) = open_authed_stream(&self.conn, &self.secret).await?;
-            send_msg(&mut send, &Request::Attach(asks.clone()), MAX_CTRL).await?;
+            send_msg(&mut send, &Request::Connect(asks.clone()), MAX_CTRL).await?;
             let reply: Reply = recv_msg(&mut recv, MAX_CTRL).await?;
             Ok((send, recv, reply))
         };
-        let (send, mut recv, reply) = asked.await.map_err(|e: KohError| {
+        let (send, recv, reply) = asked.await.map_err(|e: KohError| {
             let closed = close_error(&self.conn);
             let last = closed.as_ref().is_some_and(|e| e.code == Exit::REFUSED);
             (last, closed.unwrap_or(e))
         })?;
         reply.into_result().map_err(|e| (true, e))?;
-        // (An answer that is over its bound or is none is the last word; the transport's end
-        // is not. The name and run go back with the next attach, where the server checks them.)
-        let attached: Attached = recv_msg(&mut recv, MAX_CTRL)
-            .await
-            .map_err(|e| (e.code == Exit::FAILED, e))?;
-        Ok((send, recv, attached))
+        Ok((send, recv))
     }
 
-    /// An attach after a link went: a new stream on the connection if it lives (iroh may have
+    /// A run after a link went: a new stream on the connection if it lives (iroh may have
     /// moved it), and on a new connection of the same endpoint if it does not, or brings no
     /// answer in five seconds. On the new connection it has five seconds to be answered too.
-    async fn attach_again(&mut self, asks: &Attach) -> Attaching {
+    async fn attach_again(&mut self, asks: &Connect) -> Attaching {
         let answer = Duration::from_secs(5);
         if self.conn.close_reason().is_none() {
             match tokio::time::timeout(answer, self.attach(asks)).await {
@@ -451,17 +318,15 @@ impl Client {
         answered.map_err(unanswered)?
     }
 
-    /// `koh connect`: a session in this terminal. The session's viewer runs on the server;
-    /// what it draws is written here as it comes, and what is typed here is sent to it. Ends
-    /// with the session's program, with its status; or with 0 when its user leaves it
-    /// (`Ctrl-] .`) or the terminal is closed. The terminal is asked what it is like here, once;
-    /// nothing is asked of it across the link, where an answer could come late.
+    /// `koh connect`: a program of the server's in this terminal. What it draws is written here
+    /// as it comes, and what is typed here is sent to it. Ends with the program, with its
+    /// status; or with 0 when its user leaves it (`Ctrl-] .`) or the terminal is closed.
     pub async fn connect_interactive(self, opts: ConnectOptions) -> Result<i32> {
         let (input, output) = (std::io::stdin(), std::io::stdout());
         if !input.is_terminal() || !output.is_terminal() {
             self.close().await;
             return Err(KohError::usage(
-                "`koh connect` requires a terminal (for scripts/agents use `exec`, `run`)",
+                "`koh connect` requires a terminal (for scripts/agents use `exec`)",
             ));
         }
         let end = |end: std::os::fd::BorrowedFd| end.try_clone_to_owned().map(File::from);
@@ -509,41 +374,26 @@ impl Client {
         ended
     }
 
-    /// A session from its first attach to its end: attached, shown while the link holds, and
-    /// attached again when it does not, to the same run. While there is no link the terminal
-    /// is its own again and says so; what is typed then is held for the return, but the key
-    /// that leaves, which leaves at once.
+    /// The program from its first run to its end: shown while the link holds, and run anew
+    /// when it does not. While there is no link the terminal is its own again and says so; what
+    /// is typed then is held for the next run, but the key that leaves, which leaves at once.
     async fn session(&mut self, opts: ConnectOptions, console: &mut Console) -> Result<i32> {
-        // The terminal was asked what it is like as it was opened, once; what it says goes
-        // with every attach. What was typed before the question is the session's first keys.
         let mut keys = Keys::default();
-        let terminal = match Terminal::ask(console, &mut keys).await {
-            Ok(terminal) => terminal,
-            Err(code) => return Ok(code),
-        };
-        let mut asks = Attach {
-            name: opts.session,
-            new: opts.new,
+        let term = std::env::var("TERM").unwrap_or_default();
+        let named = term.len() <= 64 && term.bytes().all(|b| b.is_ascii_graphic());
+        let mut asks = Connect {
             size: console.size(),
+            term: if named { term } else { String::new() },
             argv: opts.argv,
             cwd: opts.cwd,
-            run: None,
-            client: RandomState::new().hash_one(std::process::id()),
-            term: terminal.term,
-            keyboard: terminal.keyboard,
-            colours: terminal.colours,
         };
-        console.flags = asks.keyboard != 0;
-        // (A new session that is given no name is asked for once: asked again after an answer
-        // that was lost, it would be started twice.)
-        let once = asks.name.is_none() && (asks.new || !asks.argv.is_empty());
         let mut attempt = 0;
         loop {
             asks.size = console.size();
             let answer = {
                 let attaching = async {
                     match attempt {
-                        0 if asks.run.is_none() => self.attach(&asks).await,
+                        0 => self.attach(&asks).await,
                         _ => {
                             tokio::time::sleep(reconnect_delay(attempt)).await;
                             self.attach_again(&asks).await
@@ -563,18 +413,8 @@ impl Client {
                 }
             };
             let (mut send, mut recv) = match answer {
-                Ok((send, recv, attached)) => {
-                    asks = Attach {
-                        name: Some(attached.name),
-                        new: false,
-                        argv: Vec::new(),
-                        cwd: None,
-                        run: Some(attached.run),
-                        ..asks
-                    };
-                    (send, recv)
-                }
-                Err((false, _)) if !(once && asks.run.is_none()) => {
+                Ok(streams) => streams,
+                Err((false, _)) => {
                     attempt += 1;
                     console.say(NO_LINK).await;
                     continue;
@@ -586,7 +426,7 @@ impl Client {
                 return Ok(code);
             }
             // The link is lost. Its streams are let go, the terminal is put back at once
-            // (nothing of the viewer's stays on while away), and it says so.
+            // (nothing of the program's stays on while away), and it says so.
             let _ = send.reset(0u32.into());
             let _ = recv.stop(0u32.into());
             console.reset().await;
@@ -596,9 +436,8 @@ impl Client {
     }
 }
 
-/// What an attach gives: the stream and what the server said of the session; or what went
-/// wrong, and whether that is the last word.
-type Attaching = std::result::Result<(SendStream, RecvStream, Attached), (bool, KohError)>;
+/// What a run gives: its stream; or what went wrong, and whether that is the last word.
+type Attaching = std::result::Result<(SendStream, RecvStream), (bool, KohError)>;
 
 /// The most typed bytes that wait for a link. More that is typed while there is none is lost.
 const MAX_HELD: usize = 64 << 10;
@@ -611,100 +450,6 @@ fn terminal_error(e: std::io::Error) -> KohError {
     KohError::failed(format!("the terminal: {e}"))
 }
 
-/// What `koh connect`'s terminal says of itself, asked by the client, once: no viewer asks
-/// across a link, where an answer may come late and be taken for typing.
-#[derive(Default)]
-struct Terminal {
-    /// Its `TERM`, if that is a name a server takes.
-    term: String,
-    /// The kitty keyboard flags it takes: 0 if it does not know the protocol, or did not say.
-    keyboard: u8,
-    /// Its foreground, background and cursor colours, as lines of fux's `colours` file.
-    colours: String,
-}
-
-impl Terminal {
-    /// What the terminal said of itself when it was asked, as its console was opened (`ASKS`):
-    /// it is read until its last answer has come, what it is, or a second is over. What came
-    /// before that answer's end are its answers, and that is all the telling of answers from
-    /// typing there is: what came after it was typed, and so was all of it where that answer
-    /// did not come (nothing is known of such a terminal: no colours, the plain keyboard). It
-    /// is not asked again. Or the code koh ends with, if its own key was typed meanwhile or
-    /// the terminal closed.
-    async fn ask(console: &mut Console, keys: &mut Keys) -> std::result::Result<Terminal, i32> {
-        let ahead = std::mem::take(&mut console.ahead);
-        keys.take(&ahead, false, true).map_or(Ok(()), Err)?;
-        let (mut said, until) = (Vec::new(), Timer::now() + Duration::from_secs(1));
-        while console.asked && what_it_is(&said).is_none() {
-            match tokio::time::timeout_at(until, console.typed.recv()).await {
-                Ok(Some(read)) => said.extend(read),
-                Ok(None) => return Err(0),
-                Err(_) => break,
-            }
-        }
-        let (answers, typed) = said.split_at(what_it_is(&said).unwrap_or(0));
-        keys.take(typed, false, true).map_or(Ok(()), Err)?;
-        Ok(Terminal::said(answers))
-    }
-
-    /// What its answers say.
-    fn said(answers: &[u8]) -> Terminal {
-        let term = std::env::var("TERM").unwrap_or_default();
-        let named = term.len() <= 64 && term.bytes().all(|b| b.is_ascii_graphic());
-        let mut terminal = Terminal {
-            term: if named { term } else { String::new() },
-            ..Terminal::default()
-        };
-        // (Of each colour what was said of it last: a terminal may say one twice.)
-        let mut colours = [
-            ("10", "foreground", None),
-            ("11", "background", None),
-            ("12", "cursor", None),
-        ];
-        for part in String::from_utf8_lossy(answers).split('\x1b') {
-            let flags = part
-                .strip_prefix("[?")
-                .and_then(|flags| flags.strip_suffix('u'));
-            terminal.keyboard = flags.map_or(terminal.keyboard, |flags| flags.parse().unwrap_or(0));
-            // `]11;rgb:1c1c/1c1c/1c1c`, ended by the next part or by BEL: a colour as fux reads
-            // one (three parts of one to four hex digits, the first eight bits of each kept).
-            let colour = part
-                .strip_prefix(']')
-                .and_then(|answer| answer.split_once(';'));
-            let Some((which, value)) = colour else {
-                continue;
-            };
-            let said = colours.iter_mut().find(|(number, ..)| *number == which);
-            let value = fux_vt::colour(value.trim_end_matches('\x07'));
-            if let (Some((.., said)), Some(value)) = (said, value) {
-                *said = Some(value);
-            }
-        }
-        for (_, name, said) in colours {
-            if let Some([r, g, b]) = said {
-                terminal.colours += &format!("{name} #{r:02x}{g:02x}{b:02x}\n");
-            }
-        }
-        terminal
-    }
-}
-
-/// What a terminal is asked: for the keyboard's flags (set, read back, given back), for three
-/// colours, and last what it is, which every terminal answers.
-const ASKS: &[u8] = b"\x1b[>31u\x1b[?u\x1b[<u\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]12;?\x1b\\\x1b[c";
-
-/// Where a terminal's answer to "what are you" ends in what it sent: after `ESC [ ? 62;4 c`.
-fn what_it_is(said: &[u8]) -> Option<usize> {
-    (0..said.len()).find_map(|at| {
-        let numbers = said.get(at..)?.strip_prefix(b"\x1b[?")?;
-        let length = numbers
-            .iter()
-            .take_while(|b| b.is_ascii_digit() || **b == b';');
-        let length = length.count();
-        (numbers.get(length) == Some(&b'c')).then_some(at + length + 4)
-    })
-}
-
 /// The client's terminal, raw from the start to the end: read by a thread and written by
 /// another, as a terminal is read and written, which waits. (So it is any terminal: a pty
 /// that is no controlling terminal, and one a kernel's event queue does not take.)
@@ -712,29 +457,26 @@ struct Console {
     /// The terminal itself: its size is asked of it, and its mode goes back when it is let go.
     raw: fuxix::Raw,
     tty: File,
-    /// What was typed before the terminal was asked what it is like, and whether it was asked.
-    ahead: Vec<u8>,
-    asked: bool,
     /// What is typed, a read at a time; closed when the terminal is.
     typed: mpsc::Receiver<Vec<u8>>,
     /// What is written, a piece at a time; and the thread that writes it, until this is closed.
     out: Option<mpsc::Sender<Vec<u8>>>,
     writer: Option<std::thread::JoinHandle<()>>,
-    /// Whether a viewer has drawn since the terminal was last put back; whether one ever
+    /// Whether the program has drawn since the terminal was last put back; whether one ever
     /// has; and whether the terminal has said that there is no link.
     drawn: bool,
     ever: bool,
     said: bool,
-    /// Whether the viewer set the keyboard's flags aside (the terminal takes some): they are
-    /// taken back with the rest then, and else not, for they would be the user's shell's.
+    /// Whether a program pushed the keyboard's flags (kitty's protocol): they are taken back
+    /// with the rest then, and else not, for they would be the user's shell's.
     flags: bool,
 }
 
-/// What puts the terminal back from whatever a viewer left it in, the viewer not being there to:
+/// What puts the terminal back from whatever a program left it in, the program not being there to:
 /// what was cut is ended (a sequence, a string), then what a frame begins is ended and the
 /// scroll region is the whole screen, and then all that fux's viewer puts back when it leaves
-/// (its modes off, the main screen, the title; the keyboard's flags taken back if it set them
-/// aside, `flags`).
+/// (its modes off, the main screen, the title; the keyboard's flags taken back if a program
+/// pushed them, `flags`).
 fn reset(flags: bool) -> Vec<u8> {
     let leaving = String::from_utf8_lossy(fux::LEAVING);
     let leaving = leaving.replace("\x1b[<u", if flags { "\x1b[<u" } else { "" });
@@ -742,26 +484,15 @@ fn reset(flags: bool) -> Vec<u8> {
 }
 
 impl Console {
-    /// Makes the terminal raw, reads what was typed before now (it was there before anything
-    /// is asked, and is no answer), and has it asked what it is like: in that order, before
-    /// anything else reads it.
+    /// Makes the terminal raw, and starts its reader and its writer.
     fn open(input: File, mut output: File) -> Result<Console> {
         let tty = input.try_clone().map_err(terminal_error)?;
         let raw = tty.try_clone().and_then(|tty| fuxix::raw_mode(tty, b""));
         let raw = raw.map_err(terminal_error)?;
-        let (mut ahead, mut piece) = (Vec::new(), [0; 4096]);
-        let waits = || fuxix::wait([(Some(tty.as_fd()), fuxix::POLLIN)], 0);
-        while waits().is_ok_and(|[typed]| typed != 0) {
-            match (&tty).read(&mut piece) {
-                Ok(n @ 1..) => ahead.extend_from_slice(piece.get(..n).unwrap_or_default()),
-                _ => break,
-            }
-        }
         let (keys, typed) = mpsc::channel(4);
+        // (A terminal that takes nothing holds the writer, and not koh, which ends when it is
+        // told to.)
         let (out, mut written) = mpsc::channel::<Vec<u8>>(1);
-        // (The question is the writer's first piece, as all that is written is: a terminal
-        // that takes nothing holds the writer, and not koh, which ends when it is told to.)
-        let asked = out.try_send(ASKS.to_vec()).is_ok();
         std::thread::spawn(move || {
             let (mut input, mut piece) = (input, [0; 4096]);
             loop {
@@ -787,8 +518,6 @@ impl Console {
         Ok(Console {
             raw,
             tty,
-            ahead,
-            asked,
             typed,
             out: Some(out),
             writer: Some(writer),
@@ -811,7 +540,7 @@ impl Console {
         }
     }
 
-    /// Puts the terminal back, if a viewer drew on it since it last was.
+    /// Puts the terminal back, if the program drew on it since it last was.
     async fn reset(&mut self) {
         if std::mem::take(&mut self.drawn) {
             self.write(reset(self.flags)).await;
@@ -845,10 +574,10 @@ impl Console {
         drop(self.raw);
     }
 
-    /// One link's time: what the viewer draws is written to the terminal, a piece at a time
+    /// One link's time: what the program draws is written to the terminal, a piece at a time
     /// (the next is read when this one is written: no more is read ahead than the stream's
     /// window), and what is typed is sent, with the terminal's size when it is another than
-    /// the viewer has. Gives the exit code at the session's end, or none when the link is lost.
+    /// the program's. Gives the exit code at the program's end, or none when the link is lost.
     async fn show(
         &mut self,
         send: &mut SendStream,
@@ -862,16 +591,18 @@ impl Console {
             out,
             drawn,
             ever,
+            flags,
             ..
         } = self;
         let first = !*ever;
-        // (The viewer's first bytes: it has set its pty raw, and nothing typed is echoed there.)
+        // (The program's first bytes: what is typed before them is read for koh's keys alone.)
         let ready = Notify::new();
         let draws = async {
             loop {
                 match recv_msg::<ViewOutput>(recv, VIEW_FRAME).await {
                     Ok(ViewOutput::Bytes(bytes)) => {
                         (*drawn, *ever) = (true, true);
+                        *flags |= pushes_flags(&bytes);
                         let written = match out {
                             Some(out) => out.send(bytes).await.is_ok(),
                             None => false,
@@ -917,7 +648,7 @@ impl Console {
                     }
                 };
                 // (A stream that takes no more has ended: how, is for what is read of it to say.
-                // It may be the session's end, whose word is still to be read.)
+                // It may be the program's end, whose word is still to be read.)
                 if send_msg(send, &message, VIEW_FRAME).await.is_err() {
                     return std::future::pending().await;
                 }
@@ -935,6 +666,18 @@ impl Console {
         }
         ended
     }
+}
+
+/// Whether `bytes` push the keyboard's flags (`ESC [ > N u`). (One cut between two pieces is
+/// not seen.)
+fn pushes_flags(bytes: &[u8]) -> bool {
+    (0..bytes.len()).any(|at| {
+        let Some(numbers) = bytes.get(at..).and_then(|b| b.strip_prefix(b"\x1b[>")) else {
+            return false;
+        };
+        let digits = numbers.iter().take_while(|b| b.is_ascii_digit()).count();
+        numbers.get(digits) == Some(&b'u')
+    })
 }
 
 fn size(tty: &File) -> ViewSize {
@@ -956,7 +699,7 @@ fn size(tty: &File) -> ViewSize {
 /// koh has one key, as ssh has: `Ctrl-] .` leaves, with a link or without one. `Ctrl-] Ctrl-]`
 /// is one Ctrl-] typed, and any other key after Ctrl-] is typed after it. What a terminal marks
 /// as pasted is text, and no key. Before any screen was drawn Ctrl-C ends koh too. Nothing else
-/// is looked for in what is typed: every other byte is the session's, as it came.
+/// is looked for in what is typed: every other byte is the program's, as it came.
 #[derive(Default)]
 struct Keys {
     /// What was read and is no whole key yet: the start of an escape sequence, of a character
@@ -980,7 +723,7 @@ struct Keys {
 }
 
 impl Keys {
-    /// Takes what was read of the terminal, for the session; and says with what code koh ends,
+    /// Takes what was read of the terminal, for the program; and says with what code koh ends,
     /// if a key of its own ends it: `Ctrl-] .` (0), or Ctrl-C while no screen was ever drawn
     /// (`first`: 130). With `whole` no more is coming for now.
     fn take(&mut self, typed: &[u8], whole: bool, first: bool) -> Option<i32> {
@@ -1030,7 +773,7 @@ impl Keys {
             };
             let key = rest.get(..length).unwrap_or_default();
             at += length;
-            // (A key let go, Ctrl by itself, the mouse and the window's focus are the session's
+            // (A key let go, Ctrl by itself, the mouse and the window's focus are the program's
             // to hear of, and no key that follows another: behind a Ctrl-] that waits they
             // wait too, for a key let go before it went down is none to a viewer.)
             if !down || name.starts_with("mouse:") || name.starts_with("focus:") {
@@ -1075,7 +818,7 @@ impl Keys {
         }
     }
 
-    /// Sends what was typed and is not sent, and ends the stream, as koh leaves: the session
+    /// Sends what was typed and is not sent, and ends the stream, as koh leaves: the program
     /// has what was typed before the key that leaves. The server ends its side when it has
     /// typed all of it; until then what it draws is read, and dropped. It is little (what
     /// one read gave, and what the stream's window held: some 20 KiB at most), and has a
@@ -1130,21 +873,6 @@ fn reconnect_delay(attempt: u32) -> Duration {
     }
 }
 
-/// Parses a signal name or number for `koh kill --signal`.
-pub fn parse_signal(s: &str) -> Result<i32> {
-    if let Ok(n) = s.parse::<i32>() {
-        return Ok(n);
-    }
-    match s.to_ascii_uppercase().trim_start_matches("SIG") {
-        "HUP" => Ok(1),
-        "INT" => Ok(2),
-        "QUIT" => Ok(3),
-        "KILL" => Ok(9),
-        "TERM" => Ok(15),
-        _ => Err(KohError::usage(format!("unknown signal {s:?}"))),
-    }
-}
-
 /// A command's input stream that is reset when it is let go of before it was finished.
 struct Unfinished(Option<SendStream>);
 
@@ -1161,68 +889,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_terminals_answers_end_with_what_it_is_and_what_comes_after_is_typed_to_the_byte() {
-        // A terminal that takes the keyboard's flags 1 and 4 and tells its colours, one ended
-        // by BEL, one of parts whose two bytes differ; then what it is, and what was typed.
-        let said: &[u8] = b"\x1b[?5u\x1b]10;rgb:d0d0/d0d0/d0d0\x1b\\\x1b]11;rgb:1234/abcd/00ff\x07\x1b]12;rgb:ff/00/7f\x1b\\\x1b[?62;4c\x1b[Als\r";
-        let end = what_it_is(said).unwrap();
-        assert_eq!(said.get(end..).unwrap(), b"\x1b[Als\r");
-        let terminal = Terminal::said(said.get(..end).unwrap());
-        assert_eq!(terminal.keyboard, 5);
-        assert_eq!(
-            terminal.colours,
-            "foreground #d0d0d0\nbackground #12ab00\ncursor #ff007f\n"
-        );
-        // A colour said twice (an answer that was on its way before koh asked) is told as it
-        // was said last: of each of the three one line, three lines at most, in their order.
-        let twice: &[u8] = b"\x1b]11;rgb:ffff/ffff/ffff\x07\x1b]12;rgb:00/00/00\x07\x1b]10;rgb:d0/d0/d0\x07\x1b]11;rgb:1c/1c/1c\x07\x1b[?6c";
-        assert_eq!(
-            Terminal::said(twice).colours,
-            "foreground #d0d0d0\nbackground #1c1c1c\ncursor #000000\n"
-        );
-        // Its last answer in pieces is none until it is whole, wherever it is cut.
-        for cut in 0..end {
-            assert_eq!(what_it_is(said.get(..cut).unwrap()), None, "{cut}");
-        }
-        // One that knows neither says what it is, and no more: no colours, the plain keyboard.
-        // What is no colour is none (a number that was not asked, a part that is no number),
-        // and flags that are no number of eight bits are none. A part of one digit is a colour's.
-        for (said, colours) in [
-            (b"\x1b[?6c".as_slice(), ""),
-            (
-                b"\x1b]10;rgb:+f/00/00\x1b\\\x1b]13;rgb:ff/00/00\x1b\\\x1b[?999u\x1b[?6c",
-                "",
-            ),
-            (
-                b"\x1b]11;rgb:1c1c/1c1c\x1b\\\x1b]10;rgb:f/0/8\x1b\\\x1b[?1;2c",
-                "foreground #ff0088\n",
-            ),
-        ] {
-            let terminal = Terminal::said(said.get(..what_it_is(said).unwrap()).unwrap());
-            assert_eq!(
-                (terminal.keyboard, terminal.colours.as_str()),
-                (0, colours),
-                "{said:?}"
-            );
-        }
-        // One that says nothing of what it is has said nothing: all it sent was typed. And
-        // what is typed is typed whole, the bytes that have an answer's form too, cut anywhere.
-        let typed: &[u8] = b"\x1b[?5u\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\x\x1b[?62c\x1b]1hello\x07y";
-        assert_eq!(
-            what_it_is(b"\x1b[?5u\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\x\x1b[?62"),
-            None
-        );
-        for cut in 0..typed.len() {
-            let mut keys = Keys::default();
-            let reads = [typed.get(..cut).unwrap(), typed.get(cut..).unwrap()];
-            assert_eq!(
-                self::typed(&mut keys, &reads, false),
-                (typed.to_vec(), None),
-                "{cut}"
-            );
-        }
-        // What puts the terminal back takes the keyboard's flags back if the viewer set them
-        // aside, and not if it did not: they would be the shell's.
+    fn the_keyboards_flags_are_taken_back_only_where_a_program_pushed_them() {
+        assert!(pushes_flags(b"ab\x1b[>1u") && pushes_flags(b"\x1b[>u"));
+        assert!(!pushes_flags(b"\x1b[>c\x1b[>4;1m\x1b[<u") && !pushes_flags(b"\x1b[>"));
+        // What puts the terminal back takes the keyboard's flags back if a program pushed
+        // them, and not if none did: they would be the shell's.
         let back = |flags| String::from_utf8(reset(flags)).unwrap();
         assert!(
             back(true).starts_with("\x18\x1b\\\x1b[?2026l\x1b[r")

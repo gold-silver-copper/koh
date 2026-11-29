@@ -162,8 +162,8 @@ pub fn load_or_create_key(role: Role, explicit: Option<&Path>) -> Result<SecretK
 
 /// Holds the server key for one server, until the file this returns is dropped (or its process
 /// ends, however it ends). A second server on the key is refused: it would have the same
-/// endpoint id, and each client connection would reach one or the other, each with its own jobs
-/// and sessions. The lock is on a file beside the key, which stays: its being there says nothing.
+/// endpoint id, and each client connection would reach one or the other, each with its own
+/// commands. The lock is on a file beside the key, which stays: its being there says nothing.
 pub fn hold_for_serving(explicit: Option<&Path>) -> Result<File> {
     let key = key_path(Role::Server, explicit)?;
     let name = key

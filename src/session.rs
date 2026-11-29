@@ -172,6 +172,10 @@ fn begin(
 fn spawn_hold(name: &str, path: &Path) -> Result<std::os::unix::net::UnixStream> {
     let listener = std::os::unix::net::UnixListener::bind(path).map_err(|e| failed(path, e))?;
     let sock = std::os::unix::net::UnixStream::connect(path).map_err(|e| failed(path, e))?;
+    // (On Linux the binary that runs, which may have been replaced by an upgrade since.)
+    #[cfg(target_os = "linux")]
+    let exe = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
     let exe = std::env::current_exe().map_err(|e| KohError::failed(format!("no koh: {e}")))?;
     let mut hold = std::process::Command::new(exe);
     hold.arg("hold")

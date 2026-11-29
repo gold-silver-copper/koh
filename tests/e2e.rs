@@ -648,6 +648,8 @@ fn signal(pid: &str, signal: &str) {
 /// client's (`cli_cfg`) and the relay's (`tap_cfg`).
 struct Host {
     tmp: TempDir,
+    /// The `koh` that serves.
+    exe: PathBuf,
     served: Option<Served>,
     port: u16,
     extra: Vec<String>,
@@ -662,6 +664,7 @@ impl Host {
         }
         let mut host = Self {
             tmp,
+            exe: env!("CARGO_BIN_EXE_koh").into(),
             served: None,
             port: 0,
             extra: extra.iter().map(|arg| arg.to_string()).collect(),
@@ -682,7 +685,7 @@ impl Host {
     /// Starts the server: the first time on a port the system gives it, and anew after `stop`
     /// on that port and the same state.
     fn serve(&mut self) {
-        let mut serve = Command::new(env!("CARGO_BIN_EXE_koh"));
+        let mut serve = Command::new(&self.exe);
         serve.args([
             "serve",
             "--no-relay",
@@ -950,6 +953,22 @@ fn two_clients_share_a_session_and_a_redraw_has_the_alternate_screen_and_modes()
     );
     one.types(b"exit\n");
     assert_eq!((one.ends(), two.ends()), (Some(0), Some(0)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_starts_when_the_binary_that_serves_was_replaced() {
+    let mut host = Host::start("sess-upgraded", &[]);
+    host.stop_by("-TERM");
+    host.exe = host.tmp.0.join("koh");
+    fs::copy(env!("CARGO_BIN_EXE_koh"), &host.exe).unwrap();
+    host.serve();
+    // An upgrade takes the binary away from under `koh serve`, which runs on.
+    fs::remove_file(&host.exe).unwrap();
+    let mut tty = host.session("new");
+    let (_shell, _) = shell_of(&mut tty, &host.tmp.0.join("shell.pid"));
+    tty.types(b"exit\n");
+    assert_eq!(tty.ends(), Some(0));
 }
 
 /// A session's socket's first word, as `koh serve` says it (`Hello::Attach`, of 80 by 24), and

@@ -7,9 +7,10 @@ use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iroh::endpoint::{RecvStream, SendStream};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use koh::Exit;
 use koh::client::Client;
@@ -23,15 +24,24 @@ use koh::server::{RunningServer, ServeOptions, start_server};
 struct TempDir(PathBuf);
 
 impl TempDir {
+    /// A new folder, its path short: a session's socket in it is named by a path that a Unix
+    /// socket can have. (Under `/tmp` if the temporary folder's own path is long, as macOS's is.)
     fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("koh-e2e-{tag}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let tmp = std::env::temp_dir();
+        let tmp = if tmp.as_os_str().len() > 32 {
+            "/tmp".into()
+        } else {
+            tmp
+        };
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = tmp.join(format!("koh-{tag}-{}-{n}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                made => break made.map(|()| Self(dir)).unwrap(),
+            }
+        }
     }
 }
 
@@ -922,6 +932,11 @@ fn a_session_outlives_its_client_and_koh_serve_and_ends_with_its_program() {
     assert_eq!(names_in(&host.tmp.0.join("run/koh/sessions")), [""; 0]);
     let output = host.said("output", &["--session", "work"]);
     assert_eq!(output.0, Some(127));
+    // A name whose socket's path would be too long for a socket: what to do is said.
+    let (long, addr) = ("n".repeat(64), host.addr());
+    let mut output = host.koh(&["output", &host.id, "--direct", &addr, "--session", &long]);
+    let said = run_bounded(&mut output, 20, "output").stderr;
+    assert!(String::from_utf8_lossy(&said).contains("set XDG_RUNTIME_DIR"));
 }
 
 /// A terminal's state, as far as a program's next bytes act on it: which screen is shown, both

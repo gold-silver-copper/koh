@@ -21,7 +21,6 @@ impl Exit {
     pub const UNREACHABLE: Self = Self(3);
     pub const REFUSED: Self = Self(4);
     pub const BUSY: Self = Self(75);
-    pub const TIMEOUT: Self = Self(124);
     pub const CANNOT_START: Self = Self(126);
     pub const NOT_FOUND: Self = Self(127);
     pub const INTERNAL: Self = Self(255);

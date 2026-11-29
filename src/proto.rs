@@ -110,7 +110,6 @@ fn exit_of(code: u8) -> Exit {
         Exit::UNREACHABLE,
         Exit::REFUSED,
         Exit::BUSY,
-        Exit::TIMEOUT,
         Exit::CANNOT_START,
         Exit::NOT_FOUND,
         Exit::INTERNAL,
@@ -260,7 +259,7 @@ mod tests {
         // What a peer says went wrong becomes this process's exit code. It is one of the codes koh
         // has for a failure; anything else a peer may say, 0 first of all, is a plain failure.
         let told = [0, 1, 2, 3, 4, 5, 75, 124, 126, 127, 200, 255];
-        let taken = [1, 1, 2, 3, 4, 1, 75, 124, 126, 127, 1, 255];
+        let taken = [1, 1, 2, 3, 4, 1, 75, 1, 126, 127, 1, 255];
         for (said, code) in told.into_iter().zip(taken) {
             let answer = Reply::Err {
                 code: said,

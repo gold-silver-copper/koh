@@ -88,7 +88,7 @@ async fn run(args: Vec<String>) -> Result<Exit> {
         "exec" => cmd_exec(rest).await,
         "connect" => cmd_connect(rest).await,
         "sessions" | "output" => cmd_session(rest, cmd == "output").await,
-        "hold" if rest.len() == 1 => koh::session::hold().await.map(|()| Exit::OK),
+        "hold" if let [name] = rest => koh::session::hold(name).await.map(|()| Exit::OK),
         other => Err(KohError::usage(format!(
             "unknown command {other:?} (try `koh --help`)"
         ))),

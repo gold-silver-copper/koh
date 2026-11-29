@@ -81,13 +81,31 @@ fn dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// The most bytes a Unix socket's path may have, with the nul that ends it.
+const SUN_PATH: usize = if cfg!(target_os = "linux") { 108 } else { 104 };
+
 fn socket(name: &str) -> Result<PathBuf> {
     if !is_safe_name(name) {
         return Err(KohError::usage(
             "a session's name is one plain word: no `/`, space or control, at most 64 bytes",
         ));
     }
-    Ok(dir()?.join(name))
+    let path = dir()?.join(name);
+    // (With room for the name it is bound under first, `early`'s.)
+    if path.as_os_str().len() + 3 > SUN_PATH {
+        return Err(KohError::failed(format!(
+            "{}: too long for a Unix socket (at most {} bytes): set XDG_RUNTIME_DIR to a \
+             shorter folder of this user's, or name the session shorter",
+            path.display(),
+            SUN_PATH - 3
+        )));
+    }
+    Ok(path)
+}
+
+/// The name a session's socket is bound under before it is `path`: one no session has.
+fn early(path: &Path, name: &str) -> PathBuf {
+    path.with_file_name(format!(". {name}"))
 }
 
 async fn put<T: Serialize>(
@@ -120,7 +138,7 @@ async fn open(name: &str, hello: Hello, launch: Option<(Connect, &str)>) -> Resu
     let path = socket(name)?;
     let (mut sock, hello) = match (UnixStream::connect(&path).await, launch) {
         (Ok(sock), _) => (sock, hello),
-        (Err(_), Some(launch)) => match begin(name, &path, launch)? {
+        (Err(_), Some(launch)) => match begin(name, &path, launch).await? {
             (sock, Some(start)) => (sock, Hello::Start(start)),
             (sock, None) => (sock, hello),
         },
@@ -136,42 +154,64 @@ async fn open(name: &str, hello: Hello, launch: Option<(Connect, &str)>) -> Resu
 
 /// The session at `path`, connected to: one that another started meanwhile, or one started
 /// here, with the program it is to run (checked only then). That is `koh hold NAME` on a socket
-/// bound here, connected to before the session runs, so that its first connection is this one.
+/// connected to before it is named `path` (see `reserve`), so that its first connection is this.
 ///
 /// One at a time does this, of all of the user's sessions: what one finds at `path` is no
-/// other's that is half begun. A socket goes only here, if nobody listens on it (a session's
-/// that was killed), and in its own session as it ends.
-fn begin(
+/// other's that is half begun. Nothing under the lock waits on a session: one that lives but
+/// takes no connections is busy. A socket goes only here, replaced if nobody listens on it (a
+/// session's that was killed), and in its own session as it ends.
+async fn begin(
     name: &str,
     path: &Path,
     (asked, shell): (Connect, &str),
 ) -> Result<(UnixStream, Option<Start>)> {
-    let dir = path.parent().unwrap_or(path);
-    let lock = fuxix::open(dir, false).and_then(|dir| dir.lock().map(|()| dir));
-    let _lock = lock.map_err(|e| failed(dir, e))?;
-    let connected = std::os::unix::net::UnixStream::connect(path);
-    let began = match connected {
-        Ok(sock) => Ok((sock, None)),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-            let start = Start::of(asked, shell)?;
-            let _ = fs::remove_file(path);
-            let started = spawn_hold(name, path);
-            if started.is_err() {
-                let _ = fs::remove_file(path);
-            }
-            started.map(|sock| (sock, Some(start)))
-        }
-        Err(e) => Err(failed(path, e)),
-    };
-    let (sock, new) = began?;
+    let dir = path.parent().unwrap_or(path).to_path_buf();
+    // (Waited for off the runtime; its holder does nothing that waits.)
+    let lock = tokio::task::spawn_blocking(move || {
+        let lock = fuxix::open(&dir, false).and_then(|d| d.lock().map(|()| d));
+        lock.map_err(|e| failed(&dir, e))
+    });
+    let _lock = lock
+        .await
+        .map_err(|e| KohError::internal(e.to_string()))??;
+    let busy = || KohError::new(Exit::BUSY, format!("session {name:?} takes no connections"));
+    let live = tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(path)).await;
+    match live.map_err(|_| busy())? {
+        Ok(sock) => return Ok((sock, None)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
+        Err(e) if e.kind() == ErrorKind::WouldBlock => return Err(busy()),
+        Err(e) => return Err(failed(path, e)),
+    }
+    let start = Start::of(asked, shell)?;
+    let sock = spawn_hold(name, path)?;
     let sock = sock.set_nonblocking(true).map(|()| sock);
     let sock = sock.and_then(UnixStream::from_std);
-    Ok((sock.map_err(|e| failed(path, e))?, new))
+    Ok((sock.map_err(|e| failed(path, e))?, Some(start)))
+}
+
+/// A listener at `path` with a connection to it already waiting: bound under `early`'s name,
+/// connected to, and only then named `path` (in place of any socket nobody listens on). What
+/// connects at `path` is behind this connection, and so it is the one that starts the session.
+fn reserve(
+    name: &str,
+    path: &Path,
+) -> Result<(
+    std::os::unix::net::UnixListener,
+    std::os::unix::net::UnixStream,
+)> {
+    let early = early(path, name);
+    let _ = fs::remove_file(&early);
+    let listener = std::os::unix::net::UnixListener::bind(&early).map_err(|e| failed(path, e))?;
+    let sock = std::os::unix::net::UnixStream::connect(&early);
+    let named = sock.and_then(|sock| fs::rename(&early, path).map(|()| sock));
+    if named.is_err() {
+        let _ = fs::remove_file(&early);
+    }
+    Ok((listener, named.map_err(|e| failed(path, e))?))
 }
 
 fn spawn_hold(name: &str, path: &Path) -> Result<std::os::unix::net::UnixStream> {
-    let listener = std::os::unix::net::UnixListener::bind(path).map_err(|e| failed(path, e))?;
-    let sock = std::os::unix::net::UnixStream::connect(path).map_err(|e| failed(path, e))?;
+    let (listener, sock) = reserve(name, path)?;
     // (On Linux the binary that runs, which may have been replaced by an upgrade since.)
     #[cfg(target_os = "linux")]
     let exe = PathBuf::from("/proc/self/exe");
@@ -185,8 +225,10 @@ fn spawn_hold(name: &str, path: &Path) -> Result<std::os::unix::net::UnixStream>
         .stderr(Stdio::null());
     fuxix::new_session(&mut hold, false);
     // (Not waited for: tokio reaps it if it ends while this server lives, and init if later.)
-    let started = tokio::process::Command::from(hold).spawn();
-    started.map_err(|e| KohError::new(Exit::CANNOT_START, format!("koh hold: {e}")))?;
+    if let Err(e) = tokio::process::Command::from(hold).spawn() {
+        let _ = fs::remove_file(path);
+        return Err(KohError::new(Exit::CANNOT_START, format!("koh hold: {e}")));
+    }
     Ok(sock)
 }
 
@@ -246,20 +288,23 @@ pub(crate) async fn screen(name: &str) -> Result<String> {
     get(&mut open(name, Hello::Screen, None).await?, MAX_CTRL).await
 }
 
-/// `koh hold NAME`: a session, on the socket that is its standard input. It ends with its
-/// program, and takes its socket away first; or, if it cannot start it, as it ends. (No other
-/// takes the socket away while this listens on it, and so it is this session's.)
-pub async fn hold() -> Result<()> {
+/// `koh hold NAME`: a session, on the socket that is its standard input (bound as `early`'s,
+/// now NAME in that folder). It ends with its program, and takes its socket away first; or, if
+/// it cannot start it, as it ends. (No other takes the socket away while this listens on it,
+/// and so it is this session's.)
+pub async fn hold(name: &str) -> Result<()> {
     let listener = std::io::stdin().as_fd().try_clone_to_owned();
     let listener = listener.map(std::os::unix::net::UnixListener::from);
     let listener = listener.and_then(|l| l.set_nonblocking(true).map(|()| l));
     let listener = listener.and_then(|l| Ok((l.local_addr()?, UnixListener::from_std(l)?)));
     let (addr, listener) =
         listener.map_err(|e| KohError::usage(format!("koh hold is koh serve's: {e}")))?;
-    let path = addr
-        .as_pathname()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+    let path = addr.as_pathname().map(|early| early.with_file_name(name));
+    let Some(path) = path.filter(|_| is_safe_name(name)) else {
+        return Err(KohError::usage(
+            "koh hold is koh serve's: no session's socket",
+        ));
+    };
     let held = run(&listener, &path).await;
     if held.is_err() {
         let _ = fs::remove_file(&path);
@@ -560,4 +605,100 @@ fn redraw(term: &Term) -> Vec<u8> {
     cursor.style().sgr(&mut out);
     let _ = write!(out, "\x1b[?25{}", on(shown.cursor_shown));
     out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    /// A new folder of the temporary folder's, short enough for sockets; gone when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("koh-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn what_connects_to_a_new_session_is_behind_the_connection_that_starts_it() {
+        // One connects to the session's name as soon as it can, over and over; what the new
+        // session's listener takes first is still always the connection made with it.
+        let scratch = Scratch::new("reserve");
+        let path = scratch.0.join("s");
+        for _ in 0..200 {
+            let racing = std::thread::spawn({
+                let path = path.clone();
+                move || {
+                    loop {
+                        if let Ok(mut sock) = std::os::unix::net::UnixStream::connect(&path) {
+                            sock.write_all(b"o").unwrap();
+                            return sock;
+                        }
+                    }
+                }
+            });
+            let (listener, mut creator) = reserve("s", &path).unwrap();
+            creator.write_all(b"c").unwrap();
+            let (mut first, _) = listener.accept().unwrap();
+            let mut said = [0];
+            first.read_exact(&mut said).unwrap();
+            assert_eq!(&said, b"c");
+            drop(racing.join().unwrap());
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_session_that_takes_no_connections_is_busy_and_not_waited_for() {
+        // A session whose queue of connections is full, and that takes none from it: starting
+        // one of that name says it is busy, at once, and leaves its socket be.
+        let scratch = Scratch::new("busy");
+        let path = scratch.0.join("full");
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        socket.bind(&path).unwrap();
+        let _listener = socket.listen(0).unwrap();
+        let mut queued = Vec::new();
+        let full = loop {
+            match UnixStream::connect(&path).await {
+                Ok(sock) => queued.push(sock),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(full.kind(), ErrorKind::WouldBlock);
+        let asks = Connect {
+            size: ViewSize {
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+            },
+            term: String::new(),
+            argv: vec!["true".into()],
+            cwd: None,
+            session: Some("full".into()),
+            create: true,
+        };
+        let begun = tokio::task::spawn(async move {
+            let begun = begin("full", &path, (asks, "/bin/sh")).await;
+            (begun.map(|_| ()).map_err(|e| e.code), path)
+        });
+        let begun = tokio::time::timeout(Duration::from_secs(10), begun).await;
+        let (begun, path) = begun
+            .expect("waited for a session that takes nothing")
+            .unwrap();
+        assert_eq!(begun, Err(Exit::BUSY));
+        assert!(path.exists());
+    }
 }

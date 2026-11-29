@@ -1,36 +1,25 @@
 [package]
 name = "koh"
-version = "0.19.4"
+version = "0.20.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 authors = ["Stephen Korzen <stephen.korzen@gmail.com>"]
 repository = "https://github.com/gold-silver-copper/koh"
-description = "Ultra-minimal peer-to-peer remote shell, jobs, and fux sessions over iroh QUIC"
+description = "Ultra-minimal peer-to-peer remote shell and mosh-like sessions over iroh QUIC"
 readme = "README.md"
 keywords = ["remote", "shell", "terminal", "iroh", "fux"]
 categories = ["command-line-utilities", "network-programming"]
 include = ["/src/**", "/README.md", "/COPYING", "/SECURITY.md", "/docs/THREAT_MODEL.md"]
 
 [dependencies]
-fux = "0.45.2"
-# (fux's own reader of a colour: the same crate fux 0.45.2 has, and no other in the lockfile.)
-fux-vt = "0.20.1"
+fux = "0.46.0"
+fux-vt = "0.21.0"
 fuxix = "0.13.0"
 iroh = "=1.3.0"
 postcard = { version = "=1.1.3", default-features = false, features = ["use-std"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 tokio = { version = "1.53.2", features = ["full"] }
-
-[dev-dependencies]
-# The fault link (`tests/link/net.rs`): a network below QUIC, for the tests alone. It is iroh's
-# custom-transport interface, and the three crates whose types that interface's traits name
-# and iroh gives no name of its own for. All are in the lockfile through iroh already, and
-# none is in a release build: a dev-dependency's features are not the package's.
-iroh = { version = "=1.3.0", features = ["unstable-custom-transports"] }
-iroh-base = "=1.3.0"
-n0-watcher = "=1.0.0"
-noq-udp = { version = "=1.3.0", default-features = false }
 
 [profile.release]
 opt-level = 2

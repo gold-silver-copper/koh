@@ -1,15 +1,12 @@
-//! koh: ultra-minimal peer-to-peer remote shell, headless jobs,
-//! and interactive fux sessions over iroh QUIC.
+//! koh: ultra-minimal peer-to-peer remote shell and mosh-like sessions over iroh QUIC.
 #![forbid(unsafe_code)]
 
 pub mod client;
-pub mod jobs;
 pub mod keys;
 pub mod net;
-mod pane;
 pub mod proto;
 pub mod server;
-mod session;
+pub mod session;
 
 use std::fmt;
 
@@ -24,7 +21,6 @@ impl Exit {
     pub const UNREACHABLE: Self = Self(3);
     pub const REFUSED: Self = Self(4);
     pub const BUSY: Self = Self(75);
-    pub const TIMEOUT: Self = Self(124);
     pub const CANNOT_START: Self = Self(126);
     pub const NOT_FOUND: Self = Self(127);
     pub const INTERNAL: Self = Self(255);
@@ -82,28 +78,6 @@ pub type Result<T> = std::result::Result<T, KohError>;
 pub(crate) fn after(from: tokio::time::Instant, long: std::time::Duration) -> tokio::time::Instant {
     const NEVER: std::time::Duration = std::time::Duration::from_secs(30 * 365 * 86_400);
     from.checked_add(long.min(NEVER)).unwrap_or(from)
-}
-
-/// A folder that goes, given another name beside where it was and removed when this is let go.
-/// (A name of its own that begins with a dot: nothing lists it as a session, and a folder that
-/// has the name already is not written over.) Giving it the name is one call however much the
-/// folder holds, and is what is done under a lock; the removing is done after, with nothing held.
-pub(crate) struct Aside(std::path::PathBuf);
-
-impl Aside {
-    /// `dir` put aside; `None` if it was not (nothing is there, as a rule), and then it is as it was.
-    pub(crate) fn of(dir: &std::path::Path) -> Option<Self> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let aside = dir.with_file_name(format!(".gone.{}.{nth}", std::process::id()));
-        std::fs::rename(dir, &aside).ok().map(|()| Self(aside))
-    }
-}
-
-impl Drop for Aside {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 /// Valid single path component (no slashes, no `.` or `..`, printable ASCII/UTF-8 without controls).

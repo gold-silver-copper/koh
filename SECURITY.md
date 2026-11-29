@@ -28,17 +28,14 @@ credit reporters who want it.
 - The proof of a client's key on each request (`src/net.rs`, `open_authed_stream` and
   `verify_client`), the allowlist (`src/server.rs`, `authorize`; `src/keys.rs`, `load_clients`),
   and what bounds a peer before and after that (`src/server.rs`, `start_server` and
-  `handle_connection`; `src/session.rs`, `Sessions`).
-- Sessions on the server (`src/session.rs`): which pane an attach is given or starts, the
-  check of a client's run and of what it says of its terminal before anything is made, a
-  client's one stream on a run, the viewer koh starts for an attach (on what pty, of which
-  pane, and that it ends with the attach), and what a client may have written into koh's own
-  `fux` session (`told`); and what an allowed key is told of a session's folder
-  (`src/pane.rs`: `koh sessions`, `koh output`, `koh wait --session`).
+  `handle_connection`).
 - The wire decoders and their bounds (`src/proto.rs`), on both ends.
-- Commands and jobs the server starts (`src/server.rs`, `handle_exec`; `src/jobs.rs`).
-- What a server can do to a client: a session, which is what a terminal's output can do and no
-  more (`src/client.rs`: `attach`, `Console`, `reset`). koh writes a session's bytes to the
+- Commands the server starts (`src/server.rs`, `handle_exec`; and `handle_connect`, the
+  program on a pty that `koh connect` asks for, with the check of what it says of its terminal,
+  and that it is hung up with its stream); and sessions (`src/session.rs`): the private folder
+  of their sockets, and the bounds on what a session keeps for a client.
+- What a server can do to a client: a terminal's output, and no more (`src/client.rs`:
+  `attach`, `Console`, `reset`). koh writes the program's bytes to the
   terminal unread; the [threat model](docs/THREAT_MODEL.md) lists what a terminal lets output
   do. In scope is that nothing else of the client is reached (no file, no command), that the
   terminal is put back at every end of `koh connect` and when a link is lost, and that what is
@@ -47,26 +44,17 @@ credit reporters who want it.
 **Out of scope: report upstream** (dependencies koh does not author):
 
 - Transport crypto, QUIC and TLS: **iroh** and its QUIC backend, **rustls**, **ring**.
-- **`fux`**, which is in koh's binary under `koh fux …` and `koh hold …`: the holder that keeps
-  a session's program and writes its pane's folder, with its terminal emulator **`fux-vt`**;
-  the viewer that `koh serve` runs for each attach to draw a session, and what it writes to
-  a terminal; and the system-call layer **`fuxix`** (PTYs, sessions, signals). What a pane's
-  files mean and what a viewer does with them is fux's: a parse or drawing bug there belongs
-  to the [fux](https://github.com/gold-silver-copper/fux) project. Which pane a viewer is
-  started on, and who may ask, is koh's.
-- **The user's terminal emulator.** What it does with the bytes a session sends is its own:
+- **`fux`**'s key reader, the terminal emulator **`fux-vt`** that keeps a session's screen, and
+  the system-call layer **`fuxix`** (PTYs, sessions, signals), which koh links: a bug there
+  belongs to the [fux](https://github.com/gold-silver-copper/fux) project.
+- **The user's terminal emulator.** What it does with the bytes a program sends is its own:
   a server reaches its parser as `ssh` to that server would.
 
 ## What a key can do
 
-- An allowed key is a shell as the server's user: commands, jobs, and sessions. There is no
+- An allowed key is a shell as the server's user: commands, and programs on a pty. There is no
   narrower key; to separate trust, run `koh serve` under another user account or on another
-  machine. A session is a `fux` pane of that user, in koh's own `fux` session: an allowed key
-  starts them, types into them, resizes them and hangs them up, and says what its terminal is
-  like into that `fux` session's `colours` and `keyboard` (the two are the session's, not a
-  pane's: a program of any session that asks its terminal is answered from them, where they are
-  there). `koh fux …` and `koh hold …` are no requests: they are fux, run by whoever runs koh,
-  on his machine.
+  machine.
 - A `clients` line must be `NAME ID`. Any line with an extra field (including an older `cp=…` or
   `exec=…` line) grants no access: its key is refused (exit 4) unless allowed by another valid
   line or by `koh serve --allow ID`, and `koh clients` names each skipped line on stderr. A
@@ -77,7 +65,7 @@ credit reporters who want it.
 
 The audits before 0.18.0 covered code the rewrite replaced; they are in the git history. An
 internal audit of the rewrite in November 2026 found a server lock that locked nothing and no
-bound on connections or sessions; the tests that guard those fixes are in `tests/e2e.rs`. It
+bound on connections; the tests that guard those fixes are in `tests/e2e.rs`. It
 also found a restricted key's copy writing through symlinks; file copy and restricted keys have
 since been removed.
 

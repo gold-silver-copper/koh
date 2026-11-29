@@ -1,4 +1,4 @@
-//! Wire protocol for koh/21 over iroh QUIC bidirectional streams.
+//! Wire protocol for koh/23 over iroh QUIC bidirectional streams.
 //! Every message is length-prefixed (`u32` big-endian) postcard with strict byte bounds.
 
 use iroh::endpoint::{RecvStream, SendStream};
@@ -7,14 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Exit, KohError, Result};
 
-/// ALPN for the `koh/21` wire protocol.
-pub const ALPN: &[u8] = b"koh/21";
+/// ALPN for the `koh/23` wire protocol.
+pub const ALPN: &[u8] = b"koh/23";
 
 pub const MAX_PROOF: usize = 512;
 pub const MAX_CTRL: usize = 1 << 20; // 1 MiB
 pub const MAX_FRAME: usize = 8 << 20; // 8 MiB
 pub const MAX_CHUNK: usize = 256 << 10; // 256 KiB
-/// The most bytes of one message on a session's stream, either way: a piece of what a viewer
+/// The most bytes of one message on a terminal's stream, either way: a piece of what the program
 /// drew, or of what was typed.
 pub const VIEW_FRAME: usize = 16 << 10;
 
@@ -40,105 +40,35 @@ pub enum Request {
         argv: Vec<String>,
         cwd: Option<String>,
     },
-    Run {
-        name: Option<String>,
-        argv: Vec<String>,
-        cwd: Option<String>,
-    },
-    Jobs {
-        name: Option<String>,
-    },
-    Logs {
-        name: String,
-        tail: Option<usize>,
-        all: bool,
-        follow: bool,
-    },
-    Kill {
-        name: String,
-        signal: i32,
-    },
-    WaitJob {
-        name: String,
-        tail: usize,
-        timeout_secs: Option<u64>,
-    },
-    Attach(Attach),
-    /// The three that read a session's folder on the server (`pane`). `Sessions` is answered with
-    /// a list of `SessionInfo`, in pieces as a text is: it is as long as the sessions that are
-    /// kept make it.
+    Connect(Connect),
+    /// The sessions that live: answered `Ok`, then a `Vec<SessionInfo>`.
     Sessions,
-    /// A session's screen, or with `last` what its last command printed: `Ok`, then the text
-    /// in pieces of bytes until the stream's end.
+    /// A session's screen as text: answered `Ok`, then a `String`.
     Output {
         session: String,
-        last: bool,
-    },
-    /// Until one more command of the session's shell has ended, the session has, or so many
-    /// seconds have gone by: `Ok` once the request is taken, a `WaitResult` without its
-    /// `tail` when it is over, then the tail as `Output`'s text.
-    WaitSession {
-        session: String,
-        timeout_secs: Option<u64>,
     },
 }
 
-/// A session as its folder says it is, for `koh sessions`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A session that lives, and how many clients are attached to it.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub name: String,
-    /// A client has a stream of it.
-    pub attached: bool,
-    /// What `state` says became of the program; `running` only while a holder lives, and
-    /// `ended` where none does and nothing says how it ended.
-    pub state: String,
-    pub cols: usize,
-    pub rows: usize,
-    pub title: String,
-    /// The holder lives and the shell's last mark is `output`.
-    pub running_command: bool,
-    /// The code of the last `end` mark, if the shell gave one.
-    pub last_exit: Option<u8>,
+    pub attached: u32,
 }
 
-/// Asks for a stream of a session, which is a fux pane on the server: answered `Ok`, then
-/// `Attached`, then what the session's viewer draws (`ViewOutput`) against what is typed
-/// (`ViewInput`).
+/// Asks for a program on a pty of the server's: answered `Ok`, then what the program draws
+/// (`ViewOutput`) against what is typed (`ViewInput`). With no session each is a new run; with
+/// one it is that session's program, started if `create` and none of that name lives.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Attach {
-    /// The session. One that is not there is started under the name; with no name it is the
-    /// newest that lives, or a new one (always, with `new` or a program).
-    pub name: Option<String>,
-    pub new: bool,
-    /// The client's terminal: its size now, on every attach.
+pub struct Connect {
+    /// The client's terminal: its size now, and its `TERM`.
     pub size: ViewSize,
+    pub term: String,
+    /// The program; none is the server's shell.
     pub argv: Vec<String>,
     pub cwd: Option<String>,
-    /// The run this client views, on every attach but its first: the session's folder is
-    /// that run or the attach is refused, and nothing is started. (A pane's `run`, as fux
-    /// reads it: `fux::run_of`.)
-    pub run: Option<u128>,
-    /// A number the client chose when it started: its older stream on the run is ended first.
-    pub client: u64,
-    /// What the client's terminal is like, which the client asked it itself, once: no
-    /// viewer asks across a link. Its `TERM`; the kitty keyboard flags it takes (0: it does
-    /// not know the protocol, or did not say); and its colours, as lines of fux's `colours`
-    /// file (`foreground #d0d0d0`), none if it told of none.
-    pub term: String,
-    pub keyboard: u8,
-    pub colours: String,
-}
-
-/// A name a session may have: one of fux's names (letters, digits, `.`, `_` and `-`, at most 64,
-/// no dot first, none that fux keeps), and so one folder: never a path. Each end holds the
-/// other's word to it.
-pub use fux::is_name as session_name;
-
-/// What follows `Ok` on an attach: the session's name and its run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Attached {
-    pub name: String,
-    pub run: u128,
+    pub session: Option<String>,
+    pub create: bool,
 }
 
 /// Initial server status reply to any `Request`.
@@ -172,34 +102,6 @@ pub enum ExecServerMsg {
     Exit(i32),
 }
 
-/// Job summary returned by `Run` / `Jobs`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JobInfo {
-    pub name: String,
-    pub state: String,
-    pub age_secs: u64,
-    pub command: String,
-}
-
-/// Streaming log message for `Logs`.
-#[derive(Debug, Serialize, Deserialize)]
-pub enum LogMsg {
-    Data(Vec<u8>),
-    Done {
-        state: String,
-        exit: Option<i32>,
-        age_secs: u64,
-    },
-}
-
-/// Result of `WaitJob` and of `WaitSession`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct WaitResult {
-    pub exit: i32,
-    pub tail: String,
-    pub detail: String,
-}
-
 /// The exit code a peer gave for what went wrong, as one of koh's own for a failure: a peer cannot
 /// make a failure exit 0, or with a code koh does not have.
 fn exit_of(code: u8) -> Exit {
@@ -208,7 +110,6 @@ fn exit_of(code: u8) -> Exit {
         Exit::UNREACHABLE,
         Exit::REFUSED,
         Exit::BUSY,
-        Exit::TIMEOUT,
         Exit::CANNOT_START,
         Exit::NOT_FOUND,
         Exit::INTERNAL,
@@ -242,7 +143,7 @@ impl ViewSize {
     }
 }
 
-/// What a client sends on a session's stream: what was typed at its terminal, as it was typed;
+/// What a client sends on a terminal's stream: what was typed at its terminal, as it was typed;
 /// and its terminal's size when that changes.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ViewInput {
@@ -250,9 +151,9 @@ pub enum ViewInput {
     Resize(ViewSize),
 }
 
-/// What a server sends on a session's stream: what the session's viewer wrote to its terminal,
-/// as it wrote it; and at the end the exit code, if the session ended (its program's) or its
-/// user left it (0). A stream that ends without `Exit` was cut: the client comes again.
+/// What a server sends on a terminal's stream: what the program wrote to its pty, as it wrote
+/// it; and at the end the program's exit code. A stream that ends without `Exit` was cut: the
+/// client comes again, and runs the program anew.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ViewOutput {
     Bytes(Vec<u8>),
@@ -342,24 +243,6 @@ pub async fn recv_msg_opt<T: DeserializeOwned>(
     decode(&buf, max).map(Some)
 }
 
-/// Sends bytes in pieces, a message each: a session's text, or a list of sessions, has no
-/// bound of its own, and no message is over its bound.
-pub async fn send_pieces(stream: &mut SendStream, bytes: &[u8]) -> Result<()> {
-    for piece in bytes.chunks(64 << 10) {
-        send_msg(stream, &piece, MAX_CHUNK).await?;
-    }
-    Ok(())
-}
-
-/// Reads what was sent in pieces, to the stream's end.
-pub async fn recv_pieces(stream: &mut RecvStream) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    while let Some(mut piece) = recv_msg_opt::<Vec<u8>>(stream, MAX_CHUNK).await? {
-        bytes.append(&mut piece);
-    }
-    Ok(bytes)
-}
-
 /// Read and decode one required frame.
 pub async fn recv_msg<T: DeserializeOwned>(stream: &mut RecvStream, max: usize) -> Result<T> {
     recv_msg_opt(stream, max)
@@ -376,7 +259,7 @@ mod tests {
         // What a peer says went wrong becomes this process's exit code. It is one of the codes koh
         // has for a failure; anything else a peer may say, 0 first of all, is a plain failure.
         let told = [0, 1, 2, 3, 4, 5, 75, 124, 126, 127, 200, 255];
-        let taken = [1, 1, 2, 3, 4, 1, 75, 124, 126, 127, 1, 255];
+        let taken = [1, 1, 2, 3, 4, 1, 75, 1, 126, 127, 1, 255];
         for (said, code) in told.into_iter().zip(taken) {
             let answer = Reply::Err {
                 code: said,

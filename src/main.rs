@@ -6,42 +6,21 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use koh::client::{Client, ConnectOptions, DialOptions, parse_signal};
+use koh::client::{Client, ConnectOptions, DialOptions};
 use koh::keys::{
     PeerEntry, Role, Route, load_clients, load_or_create_key, load_servers, parse_endpoint_id,
     parse_relay_url, reset_key, save_peers, validate_peer_name,
 };
-use koh::proto::SessionInfo;
+use koh::proto::{MAX_CTRL, Request, SessionInfo, recv_msg};
 use koh::server::{ServeOptions, cap, run_serve};
 use koh::{Exit, KohError, Result};
 
 const HELP: &str = include_str!("help.txt");
-/// What `koh help-agents` says after the help: a session's files, and the three commands
-/// that read them as a script for `koh exec`.
+/// What `koh help-agents` says after the help: recipes for scripts and agents.
 const RECIPES: &str = include_str!("help-agents.txt");
 
 fn main() -> ExitCode {
-    // fux's own command line, under two words: `koh fux …` is `fux …`, and `koh hold …` is how
-    // `koh fux start` runs this file to hold a pane (a session is such a pane). Both are fux's
-    // from their first word on, and handed over before anything else is done: a holder has no
-    // thread but fux's own, and no runtime.
-    let mut words = std::env::args_os().skip(1).peekable();
-    match words.peek().and_then(|word| word.to_str()) {
-        // A session's viewer, as `koh serve` runs it on a pty for a client's terminal: the pane,
-        // and the keyboard's flags that terminal takes.
-        Some("view-session") => {
-            let words: Vec<_> = words.skip(1).collect();
-            let [pane, keyboard] = words.as_slice() else {
-                return ExitCode::from(Exit::USAGE.0);
-            };
-            let keyboard = keyboard.to_str().and_then(|flags| flags.parse().ok());
-            let viewed = fux::view_pane(pane.into(), keyboard.unwrap_or(0));
-            return viewed.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
-        }
-        Some("fux") => return fux::command(words.skip(1)),
-        Some("hold") => return fux::command(words),
-        _ => {}
-    }
+    let words = std::env::args_os().skip(1);
     let Ok(args) = words
         .map(std::ffi::OsString::into_string)
         .collect::<std::result::Result<Vec<String>, _>>()
@@ -107,14 +86,9 @@ async fn run(args: Vec<String>) -> Result<Exit> {
         "servers" | "clients" => cmd_peers(rest, cmd == "servers"),
         "serve" => cmd_serve(rest).await,
         "exec" => cmd_exec(rest).await,
-        "rsh" => cmd_rsh(rest).await,
-        "run" => cmd_run(rest).await,
-        "jobs" => cmd_jobs(rest).await,
-        "logs" => cmd_logs(rest).await,
-        "kill" => cmd_kill(rest).await,
-        "wait" => cmd_wait(rest).await,
-        "sessions" | "output" => cmd_sessions(rest, cmd == "output").await,
-        "connect" => cmd_session(rest).await,
+        "connect" => cmd_connect(rest).await,
+        "sessions" | "output" => cmd_session(rest, cmd == "output").await,
+        "hold" if let [name] = rest => koh::session::hold(name).await.map(|()| Exit::OK),
         other => Err(KohError::usage(format!(
             "unknown command {other:?} (try `koh --help`)"
         ))),
@@ -305,14 +279,9 @@ async fn cmd_serve(args: &[String]) -> Result<Exit> {
                 .push(parse_endpoint_id(&take_opt(args, &mut i, a)?)?),
             "--shell" => opts.shell = Some(take_opt(args, &mut i, a)?),
             "--no-relay" => opts.disable_relay = true,
-            "--max-connections" | "--max-sessions" => {
+            "--max-connections" => {
                 // (A value that is no number is out of the range too, and is told the same.)
-                let most = cap(a, take_opt(args, &mut i, a)?.parse().unwrap_or(0))?;
-                if a == "--max-connections" {
-                    opts.max_connections = most;
-                } else {
-                    opts.max_sessions = most;
-                }
+                opts.max_connections = cap(a, take_opt(args, &mut i, a)?.parse().unwrap_or(0))?;
             }
             _ => return Err(KohError::usage(format!("unexpected serve flag {a:?}"))),
         }
@@ -362,18 +331,6 @@ fn parse_dial_args(
     Ok((opts, argv))
 }
 
-async fn with_client<T>(
-    server: &str,
-    opts: &DialOptions,
-    long: bool,
-    call: impl AsyncFnOnce(&Client) -> Result<T>,
-) -> Result<T> {
-    let client = Client::connect(server, opts, long).await?;
-    let res = call(&client).await;
-    client.close().await;
-    res
-}
-
 fn sh_argv(line: String) -> Vec<String> {
     vec!["/bin/sh".into(), "-c".into(), "--".into(), line]
 }
@@ -392,7 +349,10 @@ async fn run_exec(
     argv: Vec<String>,
     cwd: Option<String>,
 ) -> Result<Exit> {
-    let code = with_client(server, opts, false, async |c| c.exec(argv, cwd).await).await?;
+    let client = Client::connect(server, opts).await?;
+    let code = client.exec(argv, cwd).await;
+    client.close().await;
+    let code = code?;
     Ok(Exit(u8::try_from(code).unwrap_or(1)))
 }
 
@@ -417,259 +377,66 @@ async fn cmd_exec(args: &[String]) -> Result<Exit> {
     run_exec(&server, &opts, argv, cwd).await
 }
 
-async fn cmd_rsh(args: &[String]) -> Result<Exit> {
-    const USAGE: &str =
-        "usage: koh rsh [--key-file PATH] [--direct IP:PORT] [--relay-url URL] HOST WORD...";
-    let mut opts = DialOptions::default();
-    let mut i = 0;
-    while let Some(a) = args.get(i).map(String::as_str) {
-        if a == "--" || !a.starts_with('-') {
-            break;
-        }
-        if parse_common_dial(args, &mut i, &mut opts)? {
-            i += 1;
-            continue;
-        }
-        return Err(KohError::usage(format!(
-            "rsh does not support option {a:?} (only --key-file, --direct, --relay-url before HOST)"
-        )));
-    }
-    if args.get(i).map(String::as_str) == Some("--") {
-        i += 1;
-    }
-    let Some(host) = args.get(i) else {
-        return Err(KohError::usage(USAGE));
-    };
-    let words = args.get(i + 1..).unwrap_or_default();
-    if words.is_empty() {
-        return Err(KohError::usage(USAGE));
-    }
-    run_exec(host, &opts, sh_argv(words.join(" ")), None).await
-}
-
-async fn cmd_run(args: &[String]) -> Result<Exit> {
-    let (mut server, mut name, mut cwd, mut sh_line) = (None, None, None, None);
-    let (opts, argv) = parse_dial_args(args, true, |a, args, i| {
-        match a {
-            "--name" => name = Some(take_opt(args, i, a)?),
-            "-C" | "--cwd" => cwd = Some(take_opt(args, i, a)?),
-            "--sh" => sh_line = Some(take_opt(args, i, a)?),
-            _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
-            _ => return Err(KohError::usage(format!("unexpected run argument {a:?}"))),
-        }
-        Ok(())
-    })?;
-    let server =
-        server.ok_or_else(|| KohError::usage("usage: koh run SERVER [--name N] -- PROG ARG..."))?;
-    let argv = finish_argv(sh_line, argv, "missing command")?;
-    let done = with_client(&server, &opts, false, async |c| {
-        c.run_job(name, argv, cwd).await
-    })
-    .await?;
-    let _ = writeln!(std::io::stdout(), "{}", done.name);
-    Ok(Exit::OK)
-}
-
-async fn cmd_jobs(args: &[String]) -> Result<Exit> {
-    let (mut server, mut name) = (None, None);
-    let (opts, _) = parse_dial_args(args, false, |a, _, _| {
-        if server.is_none() {
-            server = Some(a.to_string());
-        } else if name.is_none() {
-            name = Some(a.to_string());
-        } else {
-            return Err(KohError::usage(format!("unexpected argument {a:?}")));
-        }
-        Ok(())
-    })?;
-    let server = server.ok_or_else(|| KohError::usage("usage: koh jobs SERVER [NAME]"))?;
-    let list = with_client(&server, &opts, false, async |c| c.jobs(name).await).await?;
-    // (`fux::plain`: a control character in a peer's text is a `?`, so no field holds a tab.)
-    for j in &list {
-        let [name, state, command] = [&j.name, &j.state, &j.command].map(|f| fux::plain(f));
-        let _ = writeln!(
-            std::io::stdout(),
-            "{name}\t{state}\t{}s\t{command}",
-            j.age_secs
-        );
-    }
-    Ok(Exit::OK)
-}
-
-async fn cmd_logs(args: &[String]) -> Result<Exit> {
-    let (mut server, mut name, mut tail, mut all, mut follow) = (None, None, None, false, false);
-    let (opts, _) = parse_dial_args(args, false, |a, args, i| {
-        match a {
-            "--tail" => {
-                tail = Some(
-                    take_opt(args, i, a)?
-                        .parse()
-                        .map_err(|_| KohError::usage("bad --tail"))?,
-                )
-            }
-            "--all" => all = true,
-            "-f" | "--follow" => follow = true,
-            _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
-            _ if name.is_none() && !a.starts_with('-') => name = Some(a.to_string()),
-            _ => return Err(KohError::usage(format!("unexpected logs argument {a:?}"))),
-        }
-        Ok(())
-    })?;
-    let (Some(server), Some(name)) = (server, name) else {
-        return Err(KohError::usage(
-            "usage: koh logs SERVER JOB [--tail N | --all] [-f|--follow]",
-        ));
-    };
-    let done = with_client(&server, &opts, follow, async |c| {
-        c.logs_to(name, tail, all, follow, std::io::stdout()).await
-    })
-    .await?;
-    let Some((state, exit, age)) = done else {
-        return Ok(Exit(141));
-    };
-    let _ = writeln!(std::io::stderr(), "· {state} {age}s");
-    Ok(if follow {
-        Exit(u8::try_from(exit.unwrap_or(0)).unwrap_or(1))
-    } else {
-        Exit::OK
-    })
-}
-
-async fn cmd_kill(args: &[String]) -> Result<Exit> {
-    let (mut server, mut name, mut sig) = (None, None, 15i32);
-    let (opts, _) = parse_dial_args(args, false, |a, args, i| {
-        match a {
-            "--signal" | "-s" => sig = parse_signal(&take_opt(args, i, a)?)?,
-            _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
-            _ if name.is_none() && !a.starts_with('-') => name = Some(a.to_string()),
-            _ => return Err(KohError::usage(format!("unexpected kill argument {a:?}"))),
-        }
-        Ok(())
-    })?;
-    let (Some(server), Some(name)) = (server, name) else {
-        return Err(KohError::usage("usage: koh kill SERVER JOB [--signal SIG]"));
-    };
-    let info = with_client(&server, &opts, false, async |c| c.kill_job(name, sig).await).await?;
-    if info.state != "running" {
-        let _ = writeln!(
-            std::io::stderr(),
-            "koh: job {} is not running ({})",
-            info.name,
-            info.state
-        );
-    }
-    Ok(Exit::OK)
-}
-
-async fn cmd_wait(args: &[String]) -> Result<Exit> {
-    let (mut server, mut job, mut session, mut tail, mut timeout) = (None, None, None, None, None);
-    let (opts, _) = parse_dial_args(args, false, |a, args, i| {
-        match a {
-            "--session" => session = Some(take_opt(args, i, a)?),
-            "--tail" => {
-                tail = Some(
-                    take_opt(args, i, a)?
-                        .parse()
-                        .map_err(|_| KohError::usage("bad --tail"))?,
-                )
-            }
-            "--timeout" => {
-                timeout = Some(
-                    take_opt(args, i, a)?
-                        .parse()
-                        .map_err(|_| KohError::usage("bad --timeout"))?,
-                )
-            }
-            _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
-            _ if job.is_none() && !a.starts_with('-') => job = Some(a.to_string()),
-            _ => return Err(KohError::usage(format!("unexpected wait argument {a:?}"))),
-        }
-        Ok(())
-    })?;
-    let usage = "usage: koh wait SERVER (JOB | --session NAME)";
-    let server = server.ok_or_else(|| KohError::usage(usage))?;
-    if session.is_none() && job.is_none() {
-        return Err(KohError::usage(usage));
-    }
-    if session.is_some() && (job.is_some() || tail.is_some()) {
-        let both = "a wait is for a job or for a session: JOB and --tail are a job's";
-        return Err(KohError::usage(format!(
-            "{both}, and are not said with --session"
-        )));
-    }
-    let res = with_client(&server, &opts, true, async |client| match (session, job) {
-        (Some(session), _) => client.wait_session(session, timeout).await,
-        (None, Some(name)) => client.wait_job(name, tail.unwrap_or(200), timeout).await,
-        (None, None) => Err(KohError::usage(usage)),
-    })
-    .await?;
-    let _ = std::io::stdout().write_all(res.tail.as_bytes());
-    let _ = writeln!(std::io::stderr(), "· {}", res.detail);
-    Ok(Exit(u8::try_from(res.exit).unwrap_or(1)))
-}
-
-/// `koh sessions SERVER`, and as `output` `koh output SERVER --session NAME [--last]`: what a
-/// session's folder on the server says.
-async fn cmd_sessions(args: &[String], output: bool) -> Result<Exit> {
-    let (mut server, mut session, mut last) = (None, None, false);
-    let (opts, _) = parse_dial_args(args, false, |a, args, i| {
-        match a {
-            "--session" if output => session = Some(take_opt(args, i, a)?),
-            "--last" if output => last = true,
-            _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
-            _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
-        }
-        Ok(())
-    })?;
-    let Some(server) = server.filter(|_| session.is_some() == output) else {
-        return Err(KohError::usage(match output {
-            true => "usage: koh output SERVER --session NAME [--last]",
-            false => "usage: koh sessions SERVER",
-        }));
-    };
-    let said = with_client(&server, &opts, false, async |client| match session {
-        Some(session) => client.output(session, last).await,
-        None => client
-            .sessions()
-            .await
-            .map(|list| list.iter().map(listed).collect()),
-    })
-    .await?;
-    let _ = std::io::stdout().write_all(said.as_bytes());
-    Ok(Exit::OK)
-}
-
-/// A session as a line of `koh sessions` (its texts `fux::plain`, as a job's).
-fn listed(s: &SessionInfo) -> String {
-    let attached = if s.attached { "attached" } else { "detached" };
-    let busy = if s.running_command { "busy" } else { "idle" };
-    let last = s.last_exit.map_or("-".to_string(), |code| code.to_string());
-    let [name, state, title] = [&s.name, &s.state, &s.title].map(|f| fux::plain(f));
-    format!(
-        "{name}\t{attached}\t{state}\t{busy}\texit={last}\t{}x{}\t{title}\n",
-        s.cols, s.rows
-    )
-}
-
 /// `koh connect`.
-async fn cmd_session(args: &[String]) -> Result<Exit> {
+async fn cmd_connect(args: &[String]) -> Result<Exit> {
     let mut server = None;
     let mut asks = ConnectOptions::default();
     let (opts, argv) = parse_dial_args(args, true, |a, args, i| {
         match a {
-            "--new" => asks.new = true,
-            "--session" => asks.session = Some(take_opt(args, i, a)?),
             "-C" | "--cwd" => asks.cwd = Some(take_opt(args, i, a)?),
+            "--session" => asks.session = Some(take_opt(args, i, a)?),
             _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
             _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
         }
         Ok(())
     })?;
     asks.argv = argv;
-    let server = server.ok_or_else(|| {
-        KohError::usage("usage: koh connect SERVER [--session NAME | --new] [-C DIR] [-- PROG...]")
-    })?;
+    let usage = "usage: koh connect SERVER [--session NAME] [-C DIR] [-- PROG...]";
+    let server = server.ok_or_else(|| KohError::usage(usage))?;
     let client = Client::connect_view(&server, &opts).await?;
     let code = client.connect_interactive(asks).await?;
     Ok(Exit(u8::try_from(code).unwrap_or(1)))
+}
+
+/// `koh sessions SERVER`, and `koh output SERVER --session NAME` (`output`).
+async fn cmd_session(args: &[String], output: bool) -> Result<Exit> {
+    let (mut server, mut session) = (None, None);
+    let (opts, _) = parse_dial_args(args, false, |a, args, i| {
+        match a {
+            "--session" if output => session = Some(take_opt(args, i, a)?),
+            _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
+            _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
+        }
+        Ok(())
+    })?;
+    let req = match (server.is_some(), session) {
+        (true, None) if !output => Request::Sessions,
+        (true, Some(session)) => Request::Output { session },
+        _ if output => return Err(KohError::usage("usage: koh output SERVER --session NAME")),
+        _ => return Err(KohError::usage("usage: koh sessions SERVER")),
+    };
+    let client = Client::connect(server.as_deref().unwrap_or_default(), &opts).await?;
+    let said = async {
+        let (_send, mut recv) = client.request(&req).await?;
+        let mut out = std::io::stdout().lock();
+        if output {
+            let screen: String = recv_msg(&mut recv, MAX_CTRL).await?;
+            for line in screen.lines() {
+                let _ = writeln!(out, "{}", fux::plain(line));
+            }
+        } else {
+            for s in recv_msg::<Vec<SessionInfo>>(&mut recv, MAX_CTRL).await? {
+                let attached = if s.attached > 0 {
+                    "attached"
+                } else {
+                    "detached"
+                };
+                let _ = writeln!(out, "{}\t{attached}", s.name);
+            }
+        }
+        Ok(Exit::OK)
+    };
+    let said = said.await;
+    client.close().await;
+    said
 }

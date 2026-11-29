@@ -1,9 +1,10 @@
 //! `koh serve`: QUIC listener, TLS-bound client auth,
-//! raw exec, headless jobs, and sessions, which are fux panes (`session`).
+//! raw exec, and programs on a pty for `koh connect`.
 
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::fd::AsFd as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -12,42 +13,36 @@ use std::time::Duration;
 
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::unix::pipe;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
-use crate::jobs::Jobs;
 use crate::keys::{
     Role, expand_home, hold_for_serving, home_dir, load_clients, load_or_create_key,
 };
 use crate::net::{bind_server, close_with, verify_client};
 use crate::proto::{
-    CloseCode, ExecServerMsg, MAX_CHUNK, MAX_CTRL, Reply, Request, encode, recv_msg, send_msg,
-    send_pieces,
+    CloseCode, Connect, ExecServerMsg, MAX_CHUNK, MAX_CTRL, Reply, Request, VIEW_FRAME, ViewInput,
+    ViewOutput, ViewSize, recv_msg, send_msg,
 };
-use crate::session::Sessions;
-use crate::{Exit, KohError, Result, after};
+use crate::{Exit, KohError, Result, after, session};
+use serde::{Deserialize, Serialize};
 
 pub struct ServeOptions {
     pub key_file: Option<PathBuf>,
     pub direct: Option<SocketAddr>,
     pub allow: Vec<EndpointId>,
     pub shell: Option<String>,
-    pub state_dir: Option<PathBuf>,
     pub disable_relay: bool,
     /// An endpoint that is there, of the server's key, in place of one bound here: a test's,
     /// on a link of its own. `koh serve` gives none.
     pub endpoint: Option<iroh::Endpoint>,
-    /// This binary, where the process that serves is another: a test's. It is run as fux, as a
-    /// session's holder and as its viewer. `koh serve` gives none.
-    pub session_exe: Option<PathBuf>,
     pub quiet: bool,
     /// Most connections held at once, each counted from when the server takes it up, before it
     /// proves a key.
     pub max_connections: usize,
-    /// Most sessions kept at once, running or ended: folders in the sessions' folder.
-    pub max_sessions: usize,
     /// How long a connection has, from when the server takes it up, to finish its handshake and
     /// prove a key the server allows before it is closed.
     pub proof_timeout: Duration,
@@ -67,8 +62,6 @@ const HANGUP_WAIT: Duration = Duration::from_secs(2);
 
 /// The CLI's default for `--max-connections`.
 const DEFAULT_MAX_CONNECTIONS: usize = 64;
-/// The CLI's default for `--max-sessions`.
-const DEFAULT_MAX_SESSIONS: usize = 64;
 
 /// `n` as a cap that `flag` may set: from 1 to 65535.
 pub fn cap(flag: &str, n: usize) -> Result<usize> {
@@ -88,13 +81,10 @@ impl Default for ServeOptions {
             direct: None,
             allow: Vec::new(),
             shell: None,
-            state_dir: None,
             disable_relay: false,
             endpoint: None,
-            session_exe: None,
             quiet: false,
             max_connections: DEFAULT_MAX_CONNECTIONS,
-            max_sessions: DEFAULT_MAX_SESSIONS,
             proof_timeout: Duration::from_secs(10),
         }
     }
@@ -103,8 +93,8 @@ impl Default for ServeOptions {
 struct ServerState {
     key_file: Option<PathBuf>,
     extra_allow: Vec<EndpointId>,
-    jobs: Jobs,
-    sessions: Sessions,
+    /// What `koh connect` runs when it names no program: run as a login shell.
+    shell: String,
     proof_timeout: Duration,
 }
 
@@ -145,7 +135,6 @@ impl Drop for RunningServer {
 /// Starts a server in-process (used by both `koh serve` CLI and loopback integration tests).
 pub async fn start_server(opts: ServeOptions) -> Result<RunningServer> {
     let max_connections = cap("--max-connections", opts.max_connections)?;
-    let max_sessions = cap("--max-sessions", opts.max_sessions)?;
     let secret = load_or_create_key(Role::Server, opts.key_file.as_deref())?;
     let serving = hold_for_serving(opts.key_file.as_deref())?;
     let endpoint_id = secret.public();
@@ -155,24 +144,15 @@ pub async fn start_server(opts: ServeOptions) -> Result<RunningServer> {
     };
     let direct_addr = endpoint.bound_sockets().into_iter().next();
 
-    let base = opts.state_dir.unwrap_or_else(default_state_dir);
-    let default_shell = opts
+    let shell = opts
         .shell
         .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "/bin/sh".to_string());
-    let exe = opts
-        .session_exe
-        .map_or_else(std::env::current_exe, Ok)
-        .map_err(|e| KohError::failed(format!("no path to koh: {e}")))?;
-    let sessions = Sessions::new(&base, max_sessions, default_shell, exe.clone())?;
-    let jobs = Jobs::new(&base, exe)?;
-    let sessions_dir = sessions.dir().to_path_buf();
 
     let state = Arc::new(ServerState {
         key_file: opts.key_file,
         extra_allow: opts.allow,
-        jobs,
-        sessions,
+        shell,
         proof_timeout: opts.proof_timeout,
     });
 
@@ -182,7 +162,6 @@ pub async fn start_server(opts: ServeOptions) -> Result<RunningServer> {
         if let Some(addr) = direct_addr {
             let _ = writeln!(err, "listening:     {addr}");
         }
-        let _ = writeln!(err, "sessions dir:  {}", sessions_dir.display());
     }
 
     // A connection holds one of `max_connections` places from when it is taken up here, before
@@ -251,17 +230,6 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
     }
     running.shutdown().await;
     Ok(())
-}
-
-/// Where jobs and sessions are kept when no `--state-dir` says: in the user's runtime directory,
-/// or else in the temporary directory under the effective user id (`fuxix::uid`).
-fn default_state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir).join("koh");
-    }
-    std::env::temp_dir().join(format!("koh-{}", fuxix::uid()))
 }
 
 /// Serves a connection's requests until it is gone. It is closed if by `prove_by` (so long after
@@ -349,56 +317,24 @@ async fn dispatch(
             let dir = resolve_cwd(cwd.as_deref())?;
             handle_exec(&argv, &dir, send, recv).await
         }
-        Request::Run { name, argv, cwd } => {
-            let dir = resolve_cwd(cwd.as_deref())?;
-            let info = state.jobs.run(name, argv, &dir).await?;
-            send_msg(send, &Reply::Ok, MAX_CTRL).await?;
-            send_msg(send, &info, MAX_CTRL).await
-        }
-        Request::Jobs { name } => {
-            let list = state.jobs.list(name).await?;
+        Request::Connect(asked) => match asked.session.clone() {
+            Some(name) => session::connect(&name, asked, &state.shell, send, recv).await,
+            None => handle_connect(Start::of(asked, &state.shell)?, send, recv).await,
+        },
+        Request::Sessions => {
+            let list = session::list().await?;
             send_msg(send, &Reply::Ok, MAX_CTRL).await?;
             send_msg(send, &list, MAX_CTRL).await
         }
-        Request::Logs {
-            name,
-            tail,
-            all,
-            follow,
-        } => state.jobs.logs(&name, tail, all, follow, send).await,
-        Request::Kill { name, signal } => {
-            let info = state.jobs.kill(&name, signal).await?;
+        Request::Output { session } => {
+            let screen = session::screen(&session).await?;
             send_msg(send, &Reply::Ok, MAX_CTRL).await?;
-            send_msg(send, &info, MAX_CTRL).await
+            send_msg(send, &screen, MAX_CTRL).await
         }
-        Request::WaitJob {
-            name,
-            tail,
-            timeout_secs,
-        } => state.jobs.wait(&name, tail, timeout_secs, send).await,
-        Request::Attach(asked) => {
-            let dir = resolve_cwd(asked.cwd.as_deref())?;
-            state.sessions.attach(asked, &dir, send, recv).await
-        }
-        // The three that read a session's folder.
-        Request::Sessions => {
-            let list = encode(&state.sessions.list().await?, usize::MAX)?;
-            send_msg(send, &Reply::Ok, MAX_CTRL).await?;
-            send_pieces(send, &list).await
-        }
-        Request::Output { session, last } => {
-            let text = state.sessions.output(&session, last).await?;
-            send_msg(send, &Reply::Ok, MAX_CTRL).await?;
-            send_pieces(send, &text).await
-        }
-        Request::WaitSession {
-            session,
-            timeout_secs,
-        } => state.sessions.wait(&session, timeout_secs, send).await,
     }
 }
 
-pub(crate) fn check_cmd<'a>(argv: &'a [String], cwd: &Path) -> Result<(&'a str, &'a [String])> {
+fn check_cmd<'a>(argv: &'a [String], cwd: &Path) -> Result<(&'a str, &'a [String])> {
     if !cwd.is_dir() {
         let missing = format!("no such directory: {}", cwd.display());
         return Err(KohError::new(Exit::CANNOT_START, missing));
@@ -468,13 +404,7 @@ async fn handle_exec(
                 send_msg(send, &msg, MAX_CHUNK).await.ok()?;
             }
         }
-        let status = child.wait().await.ok()?;
-        Some(
-            status
-                .code()
-                .or_else(|| status.signal().map(|s| 128 + s))
-                .unwrap_or(1),
-        )
+        Some(code_of(child.wait().await.ok()?))
     };
     let done = tokio::select! {
         _ = stopped => None,
@@ -517,4 +447,192 @@ async fn hang_up(pgid: Option<u32>, child: &mut tokio::process::Child) {
     tokio::time::sleep(HANGUP_WAIT).await;
     let _ = fuxix::signal_to(-pid, 9);
     let _ = child.wait().await;
+}
+
+/// A program for a pty, as the server has checked it: the client's size and `TERM`, the
+/// program (with none asked, the server's shell as a login shell) and its folder.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Start {
+    pub size: ViewSize,
+    term: String,
+    argv: Vec<String>,
+    dir: PathBuf,
+    login: bool,
+}
+
+impl Start {
+    pub(crate) fn of(asked: Connect, shell: &str) -> Result<Self> {
+        if asked.term.len() > 64 || !asked.term.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(KohError::usage(
+                "a client's TERM is printable, and at most 64 bytes",
+            ));
+        }
+        let dir = resolve_cwd(asked.cwd.as_deref())?;
+        let login = asked.argv.is_empty();
+        let argv = if login {
+            vec![shell.to_string()]
+        } else {
+            asked.argv
+        };
+        check_cmd(&argv, &dir)?;
+        Ok(Self {
+            size: asked.size,
+            term: asked.term,
+            argv,
+            dir,
+            login,
+        })
+    }
+}
+
+/// A program running on a pty: its end of the pty, read and written as it is ready, and the
+/// program's end, kept open to see what the program has not read of it.
+pub(crate) struct Pty {
+    pub child: tokio::process::Child,
+    pub master: std::fs::File,
+    pub slave: std::fs::File,
+    pub reads: pipe::Receiver,
+    pub writes: pipe::Sender,
+}
+
+/// Starts the program on a pty of its own, leading a session whose controlling terminal the
+/// pty is.
+pub(crate) fn spawn_pty(start: &Start) -> Result<Pty> {
+    let (prog, args) = check_cmd(&start.argv, &start.dir)?;
+    let (master, slave) = fuxix::pty(start.size.tty()).map_err(pty_error)?;
+    // (The pty's end here is read and written as it is ready, as a pipe's is: tokio's two ends
+    // of one take any descriptor that does not wait.)
+    let reads = master
+        .try_clone()
+        .and_then(pipe::Receiver::from_file_unchecked);
+    let writes = master
+        .try_clone()
+        .and_then(pipe::Sender::from_file_unchecked);
+    let (reads, writes) = (reads.map_err(pty_error)?, writes.map_err(pty_error)?);
+    let end = || slave.try_clone().map(Stdio::from).map_err(pty_error);
+    let mut program = std::process::Command::new(prog);
+    program
+        .args(args)
+        .current_dir(&start.dir)
+        .stdin(end()?)
+        .stdout(end()?)
+        .stderr(end()?);
+    if start.login {
+        let name = Path::new(prog).file_name().unwrap_or_default();
+        program.arg0(format!("-{}", name.to_string_lossy()));
+    }
+    if !start.term.is_empty() {
+        program.env("TERM", &start.term);
+    }
+    fuxix::new_session(&mut program, true);
+    let child = tokio::process::Command::from(program)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            let code = if e.kind() == std::io::ErrorKind::NotFound {
+                Exit::NOT_FOUND
+            } else {
+                Exit::CANNOT_START
+            };
+            KohError::new(code, format!("spawn: {e}"))
+        })?;
+    Ok(Pty {
+        child,
+        master,
+        slave,
+        reads,
+        writes,
+    })
+}
+
+/// An exit status as a code: 128 + N for signal N.
+pub(crate) fn code_of(status: std::process::ExitStatus) -> i32 {
+    status
+        .code()
+        .or_else(|| status.signal().map(|s| 128 + s))
+        .unwrap_or(1)
+}
+
+/// `koh connect` with no session: a program on a pty of the client's size, with the client's
+/// `TERM`. What it draws is sent as it comes and what is typed is written to it, each as its
+/// own end takes it. It ends with the program, whose status is the last word; or with the
+/// stream, when the client left or the link went: then the program's group is hung up, as an
+/// exec's is. Nothing of it is kept.
+async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStream) -> Result<()> {
+    let Pty {
+        mut child,
+        master,
+        slave,
+        mut reads,
+        mut writes,
+    } = spawn_pty(&start)?;
+    let pgid = child.id();
+    send_msg(send, &Reply::Ok, MAX_CTRL).await?;
+    // (The program's end of the pty is kept open here too, to see what it has not read of it.
+    // So the pty does not say when the program has ended: the program does.)
+    let unread = send.stopped();
+    let drawn = async {
+        let mut piece = vec![0; 8 << 10];
+        loop {
+            // (Once the program has ended, what it drew last is all there to be read.)
+            let read = tokio::select! {
+                biased;
+                read = reads.read(&mut piece) => read,
+                _ = child.wait() => reads.try_read(&mut piece),
+            };
+            let Ok(n @ 1..) = read else {
+                break;
+            };
+            let bytes = piece.get(..n).unwrap_or_default().to_vec();
+            if send_msg(send, &ViewOutput::Bytes(bytes), VIEW_FRAME)
+                .await
+                .is_err()
+            {
+                return None;
+            }
+        }
+        child.wait().await.ok()
+    };
+    let typed = async {
+        loop {
+            let taken = match recv_msg(&mut recv, VIEW_FRAME).await {
+                Ok(ViewInput::Bytes(bytes)) => writes.write_all(&bytes).await,
+                Ok(ViewInput::Resize(size)) => fuxix::set_winsize(&master, size.tty()),
+                // The stream's end; or a message no client of this sends.
+                Err(_) => break,
+            };
+            if taken.is_err() {
+                break;
+            }
+        }
+    };
+    let ended = tokio::select! {
+        biased;
+        status = drawn => status,
+        // (All the client typed is written: this side of the stream ends with it, which a
+        // client that leaves waits for before it lets its connection go.)
+        () = typed => {
+            let _ = send.finish();
+            None
+        }
+        _ = unread => None,
+    };
+    let Some(status) = ended else {
+        // What was typed is the program's to read before it is hung up: a second for it, while
+        // it lives.
+        let unread = || fuxix::wait([(Some(slave.as_fd()), fuxix::POLLIN)], 0);
+        let read = async {
+            while matches!(child.try_wait(), Ok(None)) && unread().is_ok_and(|[typed]| typed != 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(1), read).await;
+        hang_up(pgid, &mut child).await;
+        return Ok(());
+    };
+    send_msg(send, &ViewOutput::Exit(code_of(status)), VIEW_FRAME).await
+}
+
+fn pty_error(e: std::io::Error) -> KohError {
+    KohError::failed(format!("a pty: {e}"))
 }

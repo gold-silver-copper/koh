@@ -16,8 +16,8 @@ use crate::{Exit, KohError, Result};
 
 const PROOF_LABEL: &[u8] = b"koh/21 client proof";
 
-/// What koh asks of QUIC on every endpoint it binds but a session's client's: a connection that
-/// waits long (`waiting`: a server's, a `wait`'s) may be silent for 30 s, any other for 15.
+/// What koh asks of QUIC on every endpoint it binds but `koh connect`'s: a connection that
+/// waits long (`waiting`: a server's) may be silent for 30 s, any other for 15.
 /// (Public for a test that binds an endpoint of its own, on a link of its own: it is then
 /// koh's in all but its transport.)
 pub fn transport_config(waiting: bool) -> QuicTransportConfig {
@@ -27,8 +27,8 @@ pub fn transport_config(waiting: bool) -> QuicTransportConfig {
 
 /// What `koh connect` asks of QUIC. A link that is silent for eight seconds is lost: koh says
 /// so in seconds, and dials again. And a stream is read 16 KiB ahead and no further: while the
-/// link is slow, what a viewer draws waits on the server, where the viewer sees it wait and
-/// draws its next frame of what the session shows by then. That window is QUIC's own flow
+/// link is slow, what the program draws waits on the server, in its pty, where a program that
+/// draws frames sees it wait. That window is QUIC's own flow
 /// control: koh acknowledges nothing itself.
 pub fn view_transport_config() -> QuicTransportConfig {
     let window = VarInt::from_u32(16 << 10);

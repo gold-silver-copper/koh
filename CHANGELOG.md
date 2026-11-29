@@ -11,9 +11,31 @@ binary, its tests and the fuzz targets share code, and any release may change it
 > period: **v0.4.0–v0.4.3** were tagged during a rapid follow-up series but superseded by **0.4.4**
 > before publishing, and **v0.6.0** (encrypted-at-rest keys, vt100 containment, per-node-id authz) was
 > developed and folded into **0.7.0** rather than released on its own. Published versions:
-> 0.1.0–0.3.2, 0.4.4, 0.5.0, 0.7.0–0.12.0, 0.13.0, 0.14.0, 0.15.0, 0.16.0, 0.17.0, 0.17.1, 0.17.2, 0.18.0, 0.18.1, 0.19.0, 0.19.1, 0.19.2, 0.19.3 and 0.19.4 (0.12.1 is tag-only).
+> 0.1.0–0.3.2, 0.4.4, 0.5.0, 0.7.0–0.12.0, 0.13.0, 0.14.0, 0.15.0, 0.16.0, 0.17.0, 0.17.1, 0.17.2, 0.18.0, 0.18.1, 0.19.0, 0.19.1, 0.19.2, 0.19.3, 0.19.4 and 0.20.0 (0.12.1 is tag-only).
 
 ## [Unreleased]
+
+## [0.20.0] — 2026-11-29
+
+The protocol is new (`koh/23`): clients and servers before this do not work with it.
+
+### Changed
+
+- `koh connect HOST [--session NAME] [-- PROG]`: a named session is a `koh hold` process of its own
+  that keeps the program, its pty and an emulator of its screen (fux-vt), reached by `koh serve`
+  through a private socket in `STATE/sessions/`. It outlives its clients and `koh serve`; every
+  attach is drawn anew from the emulator (both screens, the saved cursors, the scroll region, the
+  pen, a waiting wrap and the input modes); a client too far behind is drawn anew instead of fed its
+  backlog. Without a name, connect runs the program on a plain pty, like ssh.
+- `koh sessions` lists the sessions and whether a client is attached; `koh output --session` prints
+  a session's screen.
+- koh needs no fux on the server and carries none: it no longer reads fux's pane folders.
+
+### Removed
+
+- `koh rsh`, `koh run`, `jobs`, `logs`, `kill`, `wait`, `koh fux`, `koh view-session` and
+  `--max-sessions`. Jobs are `koh exec host nohup …`; rsync and git go over ssh.
+- Exit code 124: nothing gives it.
 
 ## [0.19.4] — 2026-11-28
 

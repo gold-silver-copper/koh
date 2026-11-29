@@ -5,34 +5,43 @@
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iroh::endpoint::{RecvStream, SendStream};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use koh::Exit;
 use koh::client::Client;
 use koh::keys::{Role, Route, load_or_create_key};
 use koh::proto::{
-    Attach, Attached, MAX_CHUNK, MAX_CTRL, Request, VIEW_FRAME, ViewInput, ViewOutput, ViewSize,
-    recv_msg, send_msg,
+    Connect, MAX_CHUNK, MAX_CTRL, Request, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, recv_msg,
+    send_msg,
 };
 use koh::server::{RunningServer, ServeOptions, start_server};
 
 struct TempDir(PathBuf);
 
 impl TempDir {
+    /// A new folder, its path short: a session's socket in it is named by a path that a Unix
+    /// socket can have. (Under `/tmp` if the temporary folder's own path is long, as macOS's is.)
     fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("koh-e2e-{tag}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let tmp = std::env::temp_dir();
+        let tmp = if tmp.as_os_str().len() > 32 {
+            "/tmp".into()
+        } else {
+            tmp
+        };
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = tmp.join(format!("koh-{tag}-{}-{n}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                made => break made.map(|()| Self(dir)).unwrap(),
+            }
+        }
     }
 }
 
@@ -82,7 +91,7 @@ impl Door {
             loop {
                 let listed = match self.dial(&self.friend, false).await {
                     Ok(next) => {
-                        let listed = next.jobs(None).await;
+                        let listed = ask(&next).await;
                         next.close().await;
                         listed
                     }
@@ -104,6 +113,20 @@ impl Door {
     }
 }
 
+/// A request the server answers at once and runs nothing for: an exec of no command, which is
+/// a usage error once the client's key is taken.
+async fn ask(client: &Client) -> koh::Result<()> {
+    let none = Request::Exec {
+        argv: Vec::new(),
+        cwd: None,
+    };
+    match client.request(&none).await {
+        Err(e) if e.code == Exit::USAGE => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => panic!("an exec of no command was run"),
+    }
+}
+
 #[test]
 fn exec_keeps_binary_stdout_and_stderr_apart_and_a_line_with_a_leading_dash_is_a_command() {
     let host = Host::start("exec", &[]);
@@ -116,77 +139,17 @@ fn exec_keeps_binary_stdout_and_stderr_apart_and_a_line_with_a_leading_dash_is_a
         (out.status.code(), (out.stdout, out.stderr)),
         (Some(42), printed)
     );
-    // `exec --sh` and `rsh` run a line that begins with `-` as `/bin/sh -c -- LINE`.
+    // `exec --sh` runs a line that begins with `-` as `/bin/sh -c -- LINE`.
     let line = "-nosuchcmd 2>/dev/null; echo dash-ok";
-    let exec = ["exec", id, "--direct", &addr, "--sh", line];
-    let rsh = ["rsh", "--direct", &addr, id, line];
-    for args in [&exec[..], &rsh[..]] {
-        let out = run_bounded(&mut host.koh(args), 20, args[0]);
-        assert_eq!(
-            (out.status.code(), out.stdout),
-            (Some(0), b"dash-ok\n".to_vec()),
-            "{args:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn headless_jobs_raw_logs_wait_timeout_names_and_order() {
-    let door = Door::open("jobs", ServeOptions::default()).await;
-    let client = door.client().await;
-    let cwd = || Some(door.tmp.0.display().to_string());
-
-    // A line of 200 is not wrapped at 80 columns: a job's log is what it wrote, with no PTY.
-    let long_line = "X".repeat(200);
-    let script = format!("sleep 0.3; printf '{long_line}\\n'; exit 7");
-    let info = client.run_job(Some("long".into()), sh(&script), cwd());
-    assert_eq!(info.await.unwrap().name, "long");
-    // More seconds than the clock has: the job is waited for to its end.
-    let waited = client.wait_job("long".into(), 200, Some(u64::MAX)).await;
-    let waited = waited.unwrap();
-    assert_eq!((waited.exit, waited.detail.as_str()), (7, "exited 7"));
-    assert!(waited.tail.contains(&long_line));
-    let mut log = Vec::new();
-    let ended = client.logs_to("long".into(), None, true, false, &mut log);
-    let (state, exit, _) = ended.await.unwrap().unwrap();
-    assert_eq!((state.as_str(), exit), ("exited 7", Some(7)));
-    assert!(String::from_utf8_lossy(&log).contains(&long_line));
-
-    // A job given no name has the first free number; the list is the oldest first.
-    let info = client.run_job(None, sh("sleep 60"), cwd()).await.unwrap();
-    assert_eq!(info.name, "1");
-    let info = client.run_job(None, sh("true"), cwd()).await.unwrap();
-    assert_eq!(info.name, "2", "with 1 there");
-    let timed = client.wait_job("1".into(), 10, Some(1)).await.unwrap();
-    assert_eq!((timed.exit, timed.detail.as_str()), (124, "timed out"));
-    let jobs = client.jobs(None).await.unwrap();
-    let names: Vec<&str> = jobs.iter().map(|job| job.name.as_str()).collect();
-    assert_eq!(names, ["long", "1", "2"]);
-
-    // A wait and a followed log end on the server when their client lets go of what it reads,
-    // on a connection that lives: seen here as the server letting go of what the client sends.
-    let (wait, follow) = (
-        Request::WaitJob {
-            name: "1".into(),
-            tail: 10,
-            timeout_secs: None,
-        },
-        Request::Logs {
-            name: "1".into(),
-            tail: None,
-            all: false,
-            follow: true,
-        },
+    let out = run_bounded(
+        &mut host.koh(&["exec", id, "--direct", &addr, "--sh", line]),
+        20,
+        "exec",
     );
-    for request in [wait, follow] {
-        let (send, recv) = client.request(&request).await.unwrap();
-        drop(recv);
-        let ended = tokio::time::timeout(Duration::from_secs(20), send.stopped()).await;
-        assert!(ended.is_ok(), "still served: {request:?}");
-    }
-    client.kill_job("1".into(), 9).await.unwrap();
-    client.close().await;
-    door.shut().await;
+    assert_eq!(
+        (out.status.code(), out.stdout),
+        (Some(0), b"dash-ok\n".to_vec())
+    );
 }
 
 /// `koh connect` as a person runs it, in a terminal of the test's own (a pty): what it drew there
@@ -196,8 +159,6 @@ struct InTerminal {
     /// The terminal's end here, until it is closed.
     master: Option<fs::File>,
     drawn: Vec<u8>,
-    /// Whether it says what it is when it is asked, as every terminal does (once: koh asks once).
-    answers: bool,
 }
 
 impl Drop for InTerminal {
@@ -237,6 +198,7 @@ impl InTerminal {
         let mut koh = Command::new(env!("CARGO_BIN_EXE_koh"));
         koh.env("KOH_CONFIG_DIR", config)
             .env("XDG_RUNTIME_DIR", runtime)
+            .env("TERM", "xterm-256color")
             .arg("connect")
             .args(args)
             .stdin(theirs.try_clone().unwrap())
@@ -247,7 +209,6 @@ impl InTerminal {
             koh: koh.spawn().unwrap(),
             master: Some(tty),
             drawn: Vec::new(),
-            answers: true,
         }
     }
 
@@ -271,10 +232,6 @@ impl InTerminal {
             let mut some = [0u8; 4096];
             while let Some(Ok(n @ 1..)) = self.master.as_ref().map(|mut tty| tty.read(&mut some)) {
                 self.drawn.extend_from_slice(&some[..n]);
-            }
-            if self.answers && self.drawn.windows(3).any(|asked| asked == b"\x1b[c") {
-                self.answers = false;
-                self.types(b"\x1b[?62c");
             }
             if done(self) {
                 return;
@@ -357,16 +314,11 @@ fn cli_keys_peer_lists_and_usage_errors() {
     assert!(koh(&tmp.0, &["servers"]).1.contains("box "));
     assert_eq!(koh(&tmp.0, &["servers", "rm", "box"]).0, Some(0));
     assert!(!koh(&tmp.0, &["servers"]).1.contains("box "));
-    // So is a wait for a job and a session at once (what is a job's alone is not said of a
-    // session), a cap of `koh serve` out of its range, and an argument that is no UTF-8.
-    for more in [&["build"][..], &["--tail", "5"]] {
-        let args = [&["wait", "nowhere", "--session", "s"], more].concat();
-        assert_eq!(koh(&tmp.0, &args).0, Some(2), "{more:?}");
-    }
+    // So is a cap of `koh serve` out of its range, and an argument that is no UTF-8.
     let caps = [
         ("--max-connections", "18446744073709551615"),
-        ("--max-sessions", "65536"),
-        ("--max-sessions", "many"),
+        ("--max-connections", "65536"),
+        ("--max-connections", "many"),
     ];
     for (flag, value) in caps {
         // (And a flag that is none after it: a cap taken is no server that runs on.)
@@ -407,16 +359,11 @@ async fn boot_server(
     more: ServeOptions,
 ) -> koh::Result<(RunningServer, Option<Route>)> {
     fs::create_dir_all(tmp.0.join("srv_cfg")).unwrap();
-    let session_exe = more
-        .session_exe
-        .or_else(|| Some(PathBuf::from(env!("CARGO_BIN_EXE_koh"))));
     let srv = start_server(ServeOptions {
         key_file: Some(tmp.0.join("srv_cfg/server.key")),
         direct: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         allow,
         shell: Some("/bin/sh".into()),
-        state_dir: Some(tmp.0.join("state")),
-        session_exe,
         disable_relay: true,
         quiet: true,
         ..more
@@ -455,7 +402,7 @@ async fn connections_are_capped_before_auth_and_a_place_comes_back_when_one_ends
         third.code == Exit::BUSY && third.message.contains("server busy"),
         "{third:?}"
     );
-    assert_eq!(second.jobs(None).await.unwrap_err().code, Exit::BUSY);
+    assert_eq!(ask(&second).await.unwrap_err().code, Exit::BUSY);
     second.close().await;
     // The first goes: its place is the next client's.
     first.close().await;
@@ -473,7 +420,7 @@ async fn a_connection_that_proves_no_allowed_key_in_time_is_closed() {
     let stranger = new_key(&door.tmp, "stranger.key");
     let silent = door.dial(&stranger, true).await.unwrap();
     let (known, since) = (door.client().await, Instant::now());
-    known.jobs(None).await.unwrap();
+    ask(&known).await.unwrap();
     let conn = silent.connection();
     // Closed within 5 s, five times its deadline: the time is the rule.
     let closed = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
@@ -485,7 +432,7 @@ async fn a_connection_that_proves_no_allowed_key_in_time_is_closed() {
     );
     // One that proved its key in time stays past its own deadline. (The wait is the test.)
     tokio::time::sleep_until((since + Duration::from_millis(1500)).into()).await;
-    known.jobs(None).await.unwrap();
+    ask(&known).await.unwrap();
     known.close().await;
     silent.close().await;
     door.shut().await;
@@ -494,10 +441,11 @@ async fn a_connection_that_proves_no_allowed_key_in_time_is_closed() {
 #[test]
 fn a_command_that_fails_gives_its_place_back_at_once() {
     let host = Host::start("close-on-error", &["--max-connections", "1"]);
-    // No such job: the command fails after it connected. The server has one place, and the
+    // No such program: the command fails after it connected. The server has one place, and the
     // next command must find it free, not wait out the first one's connection.
-    assert_eq!(host.asked("jobs", &["no-such-job"]).0, Some(127));
-    assert_eq!(host.asked("jobs", &[]).0, Some(0));
+    let none = ["--", "/nonexistent/koh-no-such-program"];
+    assert_eq!(host.asked("exec", &none).0, Some(127));
+    assert_eq!(host.asked("exec", &["--", "true"]).0, Some(0));
 }
 
 #[tokio::test]
@@ -577,7 +525,7 @@ async fn a_handshake_that_never_finishes_gives_its_place_back_at_the_deadline() 
     first.expect("the stalled peer sent a packet").unwrap();
     // It has the server's one place: a client that comes now is told the server is busy.
     let early = door.dial(&door.friend, false).await.unwrap();
-    let busy = early.jobs(None).await.unwrap_err();
+    let busy = ask(&early).await.unwrap_err();
     assert_eq!(busy.code, Exit::BUSY, "{busy:?}");
     early.close().await;
     // The deadline is counted from when the server took that up, handshake and all: two seconds
@@ -646,30 +594,6 @@ impl Served {
 }
 
 #[test]
-fn koh_serve_keeps_its_state_under_its_user_without_kill_or_id() {
-    let tmp = TempDir::new("no-helpers");
-    let key = new_key(&tmp, "client.key");
-    let empty = tmp.0.join("empty-bin");
-    fs::create_dir_all(&empty).unwrap();
-    // Neither kill(1) nor id(1) is needed on PATH: `koh serve` uses fuxix::uid() for its default
-    // state directory and talks to job holders over `ctl` instead of spawning kill(1).
-    let mut serve = Command::new(env!("CARGO_BIN_EXE_koh"));
-    serve
-        .args(["serve", "--direct", "127.0.0.1:0", "--no-relay", "--allow"])
-        .arg(key.public().to_string())
-        .env("PATH", &empty)
-        .env("KOH_CONFIG_DIR", tmp.0.join("served_cfg"))
-        .env("TMPDIR", &tmp.0)
-        .env_remove("XDG_RUNTIME_DIR");
-    let mine = fs::metadata(&tmp.0).unwrap().uid();
-    let state = fs::canonicalize(&tmp.0).unwrap();
-    assert_eq!(
-        Served::spawn(&mut serve).says("sessions dir:"),
-        format!("{}/koh-{mine}/fux/koh-sessions", state.display())
-    );
-}
-
-#[test]
 fn a_key_that_is_a_symlink_is_read_as_the_file_it_leads_to() {
     // (koh has no anti-symlink mechanics. The one this replaced was a number written by hand
     // for each system, and the wrong one on arm64 Linux, where it refused nothing.)
@@ -693,54 +617,6 @@ fn koh(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     (said.status.code(), text(&said.stdout), text(&said.stderr))
 }
 
-/// What `ps` says of a process under one of its headings.
-fn ps(pid: &str, what: &str) -> String {
-    let said = Command::new("ps").args(["-o", what, "-p", pid]).output();
-    String::from_utf8_lossy(&said.unwrap().stdout)
-        .trim()
-        .to_string()
-}
-
-/// The holder a pane's `status` names, once it names one.
-fn holder_of(pane: &Path) -> String {
-    let status = || fs::read_to_string(pane.join("status")).unwrap_or_default();
-    let holder = || {
-        let status = status();
-        let first = status
-            .lines()
-            .next()
-            .and_then(|l| l.strip_prefix("holder "));
-        first
-            .filter(|pid| pid.parse::<u32>().is_ok())
-            .map(String::from)
-    };
-    until("the pane's status names its holder", || holder().is_some());
-    holder().unwrap_or_default()
-}
-
-#[test]
-fn koh_fux_is_fux_and_a_holder_has_no_runtime() {
-    let tmp = TempDir::new("koh-fux");
-    let run = fs::canonicalize(&tmp.0).unwrap().join("run");
-    // `koh fux start` is fux's, and the pane it starts is held by this same file under the word
-    // `hold`: no `fux` is looked for.
-    let named = run.join("ws/p");
-    let args = ["fux", "start", named.to_str().unwrap(), "--", "sleep", "30"];
-    let (code, pane, said) = koh(&run, &args);
-    assert_eq!((code, pane.as_str()), (Some(0), args[2]), "{said}");
-    let holder = holder_of(&named);
-    let args = ps(&holder, "args=");
-    let words: Vec<&str> = args.split_whitespace().collect();
-    assert_eq!(words[..2], [env!("CARGO_BIN_EXE_koh"), "hold"], "{args}");
-    // The holder is fux's code and nothing of koh's: the thread it began with and the one fux
-    // waits for the program on. A runtime would be a thread for each core.
-    if cfg!(target_os = "linux") {
-        let threads = fs::read_dir(format!("/proc/{holder}/task")).unwrap();
-        assert!(threads.count() <= 2);
-    }
-    fs::write(named.join("ctl"), "kill\n").unwrap();
-}
-
 #[tokio::test]
 async fn a_message_with_more_after_it_is_no_message() {
     let door = Door::open("more-after", ServeOptions::default()).await;
@@ -748,7 +624,11 @@ async fn a_message_with_more_after_it_is_no_message() {
     // A request as it is sent, and one byte more inside its frame.
     let conn = client.connection();
     let (mut send, mut recv) = koh::net::open_authed_stream(&conn, key).await.unwrap();
-    let mut body = postcard::to_allocvec(&Request::Jobs { name: None }).unwrap();
+    let none = Request::Exec {
+        argv: Vec::new(),
+        cwd: None,
+    };
+    let mut body = postcard::to_allocvec(&none).unwrap();
     body.push(0);
     koh::proto::send_frame(&mut send, &body).await.unwrap();
     // The server reads no request in it, and answers none: it closes the connection.
@@ -759,7 +639,7 @@ async fn a_message_with_more_after_it_is_no_message() {
     door.shut().await;
 }
 
-// ---- sessions: a real `koh serve`, real `koh connect` ---------------------------
+// ---- a real `koh serve`, real `koh connect` ---------------------------
 
 /// Waits, twenty seconds at most, until `done` says so.
 fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -774,39 +654,16 @@ fn signal(pid: &str, signal: &str) {
     let _ = Command::new("kill").args([signal, pid]).status();
 }
 
-fn screen(dir: &Path) -> String {
-    fs::read_to_string(dir.join("shown/screen")).unwrap_or_default()
-}
-
-/// A real `koh serve`, its sessions in the test's folder, and two keys it allows: a client's
-/// (`cli_cfg`) and the relay's (`tap_cfg`). The holders it started are ended with it.
+/// A real `koh serve`, its configuration in the test's folder, and two keys it allows: a
+/// client's (`cli_cfg`) and the relay's (`tap_cfg`).
 struct Host {
     tmp: TempDir,
+    /// The `koh` that serves.
+    exe: PathBuf,
     served: Option<Served>,
     port: u16,
     extra: Vec<String>,
     id: String,
-    sessions: PathBuf,
-}
-
-impl Drop for Host {
-    fn drop(&mut self) {
-        // The holders of the sessions that live are ended: each keeps its folder locked. (A
-        // pane a test wrote by hand names a holder that is none, or is some other process.)
-        for pane in fs::read_dir(&self.sessions).into_iter().flatten().flatten() {
-            let folder = fuxix::open(pane.path(), false).map(|folder| folder.try_lock_shared());
-            if matches!(folder, Ok(Err(fs::TryLockError::WouldBlock))) {
-                signal(&holder_of(&pane.path()), "-KILL");
-            }
-        }
-        if let Some(jobs) = self.sessions.parent().map(|fux| fux.join("koh-jobs")) {
-            for pane in fs::read_dir(jobs).into_iter().flatten().flatten() {
-                if let Ok(mut ctl) = fuxix::open_fifo(pane.path().join("ctl")) {
-                    let _ = ctl.write_all(b"kill 9\n");
-                }
-            }
-        }
-    }
 }
 
 impl Host {
@@ -817,11 +674,11 @@ impl Host {
         }
         let mut host = Self {
             tmp,
+            exe: env!("CARGO_BIN_EXE_koh").into(),
             served: None,
             port: 0,
             extra: extra.iter().map(|arg| arg.to_string()).collect(),
             id: String::new(),
-            sessions: PathBuf::new(),
         };
         host.serve();
         host
@@ -838,7 +695,7 @@ impl Host {
     /// Starts the server: the first time on a port the system gives it, and anew after `stop`
     /// on that port and the same state.
     fn serve(&mut self) {
-        let mut serve = Command::new(env!("CARGO_BIN_EXE_koh"));
+        let mut serve = Command::new(&self.exe);
         serve.args([
             "serve",
             "--no-relay",
@@ -859,13 +716,7 @@ impl Host {
         self.id = served.says("koh server id:");
         let bound: SocketAddr = served.says("listening:").parse().unwrap();
         self.port = bound.port();
-        self.sessions = PathBuf::from(served.says("sessions dir:"));
         self.served = Some(served);
-    }
-
-    /// Stops the server as Ctrl-C does, and waits until it is gone.
-    fn stop(&mut self) {
-        self.stop_by("-INT");
     }
 
     fn stop_by(&mut self, how: &str) {
@@ -874,30 +725,55 @@ impl Host {
         wait_child(&mut served.server, 15, "koh serve stop");
     }
 
-    fn pane(&self, name: &str) -> PathBuf {
-        self.sessions.join(name)
+    /// `koh connect` to this server in a terminal of the test's, running `program` there (none
+    /// is the server's shell).
+    fn attach(&self, program: &[String]) -> InTerminal {
+        self.attach_on(InTerminal::pty(), program, true)
     }
 
-    fn attach(&self, asks: &[&str], program: &[String]) -> InTerminal {
-        self.attach_on(InTerminal::pty(), asks, program, true)
-    }
-
-    fn attach_on(
-        &self,
-        pty: (fs::File, fs::File),
-        asks: &[&str],
-        program: &[String],
-        its: bool,
-    ) -> InTerminal {
+    fn attach_on(&self, pty: (fs::File, fs::File), program: &[String], its: bool) -> InTerminal {
         let addr = self.addr();
         let mut args = vec![self.id.as_str(), "--direct", &addr];
-        args.extend_from_slice(asks);
         if !program.is_empty() {
             args.push("--");
             args.extend(program.iter().map(String::as_str));
         }
         let (config, runtime) = (self.tmp.0.join("cli_cfg"), self.tmp.0.join("crun"));
         InTerminal::connect_on(pty, &config, &runtime, &args, its)
+    }
+
+    /// `koh connect --session NAME` to this server, in a terminal of the test's.
+    fn session(&self, name: &str) -> InTerminal {
+        self.session_with(name, &[])
+    }
+
+    /// `koh connect --session NAME MORE...`.
+    fn session_with(&self, name: &str, more: &[&str]) -> InTerminal {
+        let addr = self.addr();
+        let mut args = vec![self.id.as_str(), "--direct", &addr, "--session", name];
+        args.extend(more);
+        let (config, runtime) = (self.tmp.0.join("cli_cfg"), self.tmp.0.join("crun"));
+        InTerminal::connect(&config, &runtime, &args)
+    }
+
+    /// A client of this server's in this process, with the client's key.
+    async fn client(&self) -> Client {
+        let (id, addr) = (self.id.parse().unwrap(), self.addr().parse().unwrap());
+        let route = Some(Route::Direct(addr));
+        Client::connect_direct(self.key("cli_cfg"), id, route, true)
+            .await
+            .unwrap()
+    }
+
+    /// `koh WORD SERVER MORE...` to this server: how it ended, and what it printed.
+    fn said(&self, word: &str, more: &[&str]) -> (Option<i32>, String) {
+        let addr = self.addr();
+        let mut koh = self.koh(&[word, &self.id, "--direct", &addr]);
+        let out = run_bounded(koh.args(more), 20, word);
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
     }
 
     /// A `koh` of the client's, with its key and a runtime directory of its own.
@@ -911,38 +787,34 @@ impl Host {
             .stdout(Stdio::null());
         koh
     }
-
-    /// The client, in this process: for a test that speaks a session's messages itself.
-    async fn client(&self) -> Client {
-        let server = koh::keys::parse_endpoint_id(&self.id).unwrap();
-        let route = Some(Route::Direct(self.addr().parse().unwrap()));
-        Client::connect_direct(self.key("cli_cfg"), server, route, true)
-            .await
-            .unwrap()
-    }
 }
 
 #[test]
 fn koh_connect_in_a_terminal_has_its_keys_and_ends_when_the_program_does() {
     let host = Host::start("connect-tty", &[]);
-    let pane = host.pane("1");
-    let program = "stty -icanon -echo; echo READY; od -An -tx1 -N2; head -c 1 >/dev/null; exit 7";
-    // The detach key, Ctrl-] and a dot: koh leaves with 0, and the session runs on.
-    let mut first = host.attach(&[], &sh(program));
-    first.until("the terminal shows READY", |tty| tty.drew(0, b"READY"));
+    // The detach key, Ctrl-] and a dot: koh leaves with 0, and the program, which had the
+    // client's TERM, is hung up.
+    let pid = host.tmp.0.join("pid");
+    let script = "echo $$ > \"$0\"; echo \"READY-$TERM\"; exec sleep 60";
+    let program = ["sh", "-c", script, pid.to_str().unwrap()].map(String::from);
+    let mut first = host.attach(&program);
+    first.until("the terminal shows READY", |tty| {
+        tty.drew(0, b"READY-xterm-256color")
+    });
     first.types(b"\x1d.");
     assert_eq!(first.ends(), Some(0));
-    assert_eq!(fs::read_to_string(pane.join("state")).unwrap(), "running\n");
+    let pid = fs::read_to_string(&pid).unwrap();
+    until("the program is hung up", || !pid_running(pid.trim()));
     // koh's key typed twice is the key's own byte, typed to the program; and C-b is no key of
-    // koh's: it is the session's as it is typed.
-    let mut second = host.attach(&["--session", "1"], &[]);
+    // koh's: it is the program's as it is typed.
+    let program = "stty -icanon -echo; echo READY; od -An -tx1 -N2 | tr -s ' '; head -c 1 >/dev/null; stty size; head -c 1 >/dev/null; exit 7";
+    let mut second = host.attach(&sh(program));
     second.until("the terminal shows READY", |tty| tty.drew(0, b"READY"));
     second.types(b"\x1d\x1d\x02");
-    let typed = |_: &mut InTerminal| {
-        screen(&pane).split_whitespace().collect::<Vec<_>>() == ["READY", "1d", "02"]
-    };
-    second.until("the program reads the two bytes", typed);
-    // The terminal's size is the session's, also when it changes.
+    second.until("the program reads the two bytes", |tty| {
+        tty.drew(0, b"1d 02")
+    });
+    // The terminal's size is the program's, also when it changes.
     let size = fuxix::Winsize {
         rows: 30,
         cols: 100,
@@ -950,25 +822,40 @@ fn koh_connect_in_a_terminal_has_its_keys_and_ends_when_the_program_does() {
         ypixel: 600,
     };
     fuxix::set_winsize(second.tty(), size).unwrap();
-    let resized = |_: &mut InTerminal| fs::read_to_string(pane.join("size")).unwrap() == "100 30\n";
-    second.until("the session takes the terminal's size", resized);
-    // The program's end is the end of `koh connect`, with the program's status: nobody has to
-    // type the detach key at a session that is over. No local session files were created.
+    // (The client looks at its terminal's size ten times a second.)
+    std::thread::sleep(Duration::from_millis(300));
     second.types(b"x");
+    second.until("the program has the terminal's size", |tty| {
+        tty.drew(0, b"30 100")
+    });
+    // The program's end is the end of `koh connect`, with the program's status: nobody has to
+    // type the detach key at a program that is over. No local files were created.
+    second.types(b"y");
     assert_eq!(second.ends(), Some(7));
     assert_eq!(names_in(&host.tmp.0.join("crun")), [""; 0]);
 }
 
 #[test]
-fn viewer_reconnects_after_serve_restarts_and_a_killed_server_leaves_no_viewer() {
-    let mut host = Host::start("view-restart", &[]);
-    let mut tty = host.attach(&["--session", "s"], &[]);
-    let pane = host.pane("s");
-    tty.until("the session is shown", |_| viewers(&host).len() == 1);
-    let holder = holder_of(&pane);
+fn a_program_that_draws_nothing_until_it_is_typed_to_is_typed_to() {
+    // (As cat, but what it gives back is no echo: the terminal here echoes until koh has it raw.)
+    let host = Host::start("cat", &[]);
+    let mut tty = host.attach(&sh("exec tr x y"));
+    tty.types(b"xxx\n");
+    tty.until("it gives back what it was typed", |tty| tty.drew(0, b"yyy"));
+    tty.types(b"\x1d.");
+    assert_eq!(tty.ends(), Some(0));
+}
+
+#[test]
+fn koh_connect_runs_its_program_again_when_the_link_comes_back() {
+    let mut host = Host::start("again", &[]);
+    // No program is the server's shell, as a login shell.
+    let mut tty = host.attach(&[]);
+    tty.types(b"echo \"up$0\"\n");
+    tty.until("the login shell runs", |tty| tty.drew(0, b"up-sh"));
     // Stopped as Ctrl-C does, and as a service is told to end (`systemctl restart`): its
     // clients hear of it at once, and not after the eight seconds of silence that end a link
-    // that died. What is typed meanwhile is held, and typed when the server is back.
+    // that died. What is typed meanwhile is held, and typed into the run that comes next.
     for how in ["-INT", "-TERM"] {
         let drawn = tty.drawn.len();
         host.stop_by(how);
@@ -986,112 +873,299 @@ fn viewer_reconnects_after_serve_restarts_and_a_killed_server_leaves_no_viewer()
             tty.drew(drawn, back.as_bytes())
         });
     }
-    assert_eq!(holder_of(&pane), holder);
-    // Killed outright, its viewer killed with it (the server is stopped first: it removes the
-    // folder of a viewer it sees end): the server that starts next removes what that viewer
-    // left, and the client is shown the session again.
-    let viewer = viewers(&host)[0].trim_start_matches(".view.").to_string();
-    let server = host.served.as_ref().unwrap().server.id().to_string();
-    signal(&server, "-STOP");
-    until("the server is stopped", || {
-        ps(&server, "stat=").starts_with('T')
-    });
-    signal(&viewer, "-KILL");
-    signal(&server, "-KILL");
-    let drawn = tty.drawn.len();
-    tty.until("link down", |tty| tty.drew(drawn, b"no link"));
-    assert_eq!(viewers(&host).len(), 1);
-    host.served = None;
-    host.serve();
-    tty.types(b"echo again-''42\n");
-    tty.until("the session is shown again", |tty| {
-        tty.drew(drawn, b"again-42")
-    });
-    assert!(viewers(&host).len() == 1 && !viewers(&host).contains(&format!(".view.{viewer}")));
-    // Killed outright, the server leaves a viewer that reads the end of its terminal and goes.
-    let viewer = viewers(&host)[0].trim_start_matches(".view.").to_string();
-    signal(
-        &host.served.as_ref().unwrap().server.id().to_string(),
-        "-KILL",
-    );
-    until("the viewer has gone by itself", || !pid_running(&viewer));
+    tty.types(b"exit 3\n");
+    assert_eq!(tty.ends(), Some(3));
+}
+
+/// Types into a session's shell that it writes its pid to `file`: the shell is killed when the
+/// guard goes, however the test ends (and its session with it).
+fn shell_of(tty: &mut InTerminal, file: &Path) -> (KillPid, String) {
+    tty.types(format!("echo $$ > '{}'\n", file.display()).as_bytes());
+    let shell = KillPid::new(file.to_path_buf());
+    let pid = shell.pid();
+    (shell, pid)
 }
 
 #[test]
-fn one_session_draws_to_two_terminals_and_survives_hangup() {
-    let host = Host::start("view-two", &[]);
-    // The first on a pty that is no controlling terminal of its own.
-    let (config, runtime) = (host.tmp.0.join("cli_cfg"), host.tmp.0.join("crun"));
-    let asks = ["--direct", &host.addr(), &host.id, "--session", "s"];
-    let mut a = InTerminal::connect_on(InTerminal::pty(), &config, &runtime, &asks, false);
-    a.types(b"printf '\\033[?1049h'; echo fullscreen-$((6*7))\n");
-    a.until("alternate screen", |tty| tty.drew(0, b"fullscreen-42"));
-    // A second terminal comes to the session: it is shown the screen as it is now. (This one is
-    // a terminal that draws what it is sent, a pane of fux's: a viewer sends the cells that
-    // changed, and a line of text is not one run of bytes.)
-    let b = InPane::connect(&host, "second", &[], &["--session", "s"]);
-    let shows = |what: &str| b.says("shown/screen").contains(what);
-    until("the second terminal shows the current screen", || {
-        shows("fullscreen-42")
+fn a_session_outlives_its_client_and_koh_serve_and_ends_with_its_program() {
+    let mut host = Host::start("sess", &[]);
+    let start = host.tmp.0.join("start");
+    fs::create_dir(&start).unwrap();
+    let in_start = ["-C", start.to_str().unwrap()];
+    let mut first = host.session_with("work", &in_start);
+    let (mut shell, pid) = shell_of(&mut first, &host.tmp.0.join("shell.pid"));
+    first.types(b"echo first-''drawn\n");
+    first.until("the shell runs", |tty| tty.drew(0, b"first-drawn"));
+    // Its client killed, the session lives on: a new client is shown its screen as it is, and
+    // types into the same shell.
+    drop(first);
+    let mut tty = host.session_with("work", &in_start);
+    tty.until("the screen is redrawn", |tty| tty.drew(0, b"first-drawn"));
+    let same = format!("same-{pid}");
+    tty.types(b"echo same-$$\n");
+    tty.until("the same shell", |tty| tty.drew(0, same.as_bytes()));
+    // `koh serve` restarted: the client attaches again by itself, and is redrawn.
+    // The folder it was started in is gone by then: it is the session's no more, and the
+    // client that asked for it is attached all the same.
+    let drawn = tty.drawn.len();
+    host.stop_by("-TERM");
+    tty.until("link down", |tty| tty.drew(drawn, b"no link"));
+    fs::remove_dir(&start).unwrap();
+    host.serve();
+    tty.until("redrawn after the restart", |tty| {
+        tty.drew(drawn, same.as_bytes())
     });
-    // The first is closed: its koh ends with 0, its viewer with it, and the second goes on to
-    // the session's end.
-    drop(a.master.take());
-    assert_eq!(a.ends(), Some(0));
-    until("its viewer is gone", || viewers(&host).len() == 1);
-    b.types(b"echo still-''here\n");
-    until("the second terminal goes on", || shows("still-here"));
-    b.types(b"exit 9\n");
-    assert_eq!(b.ends(), "exited 9");
+    tty.types(b"echo again-$$\n");
+    let again = format!("again-{pid}");
+    tty.until("the same shell again", |tty| {
+        tty.drew(drawn, again.as_bytes())
+    });
+    assert_eq!(
+        host.said("sessions", &[]),
+        (Some(0), "work\tattached\n".into())
+    );
+    // The program's end is the session's: its socket goes, and so does it.
+    tty.types(b"exit 4\n");
+    assert_eq!(tty.ends(), Some(4));
+    shell.dead_within(5, "the session's shell");
+    assert_eq!(host.said("sessions", &[]), (Some(0), String::new()));
+    assert_eq!(names_in(&host.tmp.0.join("run/koh/sessions")), [""; 0]);
+    let output = host.said("output", &["--session", "work"]);
+    assert_eq!(output.0, Some(127));
 }
 
-/// An attach as a test asks it: of the session `name`, or of a new one running `program`.
-fn asks(name: Option<&str>, program: &[String]) -> Attach {
-    Attach {
-        name: name.map(String::from),
-        new: name.is_none(),
-        size: ViewSize {
-            cols: 80,
-            rows: 24,
-            ..ViewSize::default()
-        },
-        argv: program.to_vec(),
-        cwd: None,
-        run: None,
-        client: 7,
-        term: "xterm-256color".into(),
-        keyboard: 0,
-        colours: String::new(),
-    }
+/// A terminal's state, as far as a program's next bytes act on it: which screen is shown, both
+/// screens' rows with their looks, the cursor and its pen, the saved cursor of the main screen,
+/// the scroll region and the input modes; after `prefed`, what the terminal had before, and then
+/// what it was sent.
+fn state(prefed: &[u8], drawn: &[u8]) -> String {
+    let mut term = fux_vt::Term::new(80, 24);
+    term.feed(prefed);
+    term.feed(drawn);
+    let shown = term.shown();
+    let (alt, cursor, saved) = (shown.is_alt(), shown.cursor, term.saved(false));
+    let main = fux_vt::files::render(&term, false).map(|files| files.styled);
+    let top = alt.then(|| fux_vt::files::render(&term, true).map(|files| files.styled));
+    let said = format!(
+        "alt {alt} at {} {} waits {} pen {:?}; main's saved {} {} {:?}; margins {:?}, autowrap {}, ",
+        cursor.row,
+        cursor.col,
+        cursor.waits_to_wrap(),
+        cursor.style(),
+        saved.row,
+        saved.col,
+        saved.style(),
+        term.margins(),
+        shown.autowrap(),
+    );
+    let modes = fux_vt::files::modes(&mut term);
+    format!("{said}{modes}\nmain:\n{main:?}\nalt:\n{top:?}")
 }
 
-/// An attach by the client in this process: the stream, and what the server said of the session.
-async fn attach(client: &Client, asks: Attach) -> koh::Result<(SendStream, RecvStream, Attached)> {
-    let (send, mut recv) = client.request(&Request::Attach(asks)).await?;
-    let attached = recv_msg(&mut recv, MAX_CTRL).await?;
-    Ok((send, recv, attached))
-}
-
-/// Reads a session's stream to its end: its last word, if it had one.
-async fn drawn(from: &mut RecvStream) -> Option<i32> {
+/// Waits until each terminal of `others`, after what it had before, is in the state the
+/// `reference` is in, once that has `ready` in it.
+fn same_state(
+    what: &str,
+    reference: &mut InTerminal,
+    others: &mut [(&mut InTerminal, &[u8])],
+    ready: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        match koh::proto::recv_msg_opt::<ViewOutput>(from, VIEW_FRAME).await {
-            Ok(Some(ViewOutput::Bytes(_))) => {}
-            Ok(Some(ViewOutput::Exit(code))) => return Some(code),
-            _ => return None,
+        reference.until(what, |_| true);
+        let want = state(b"", &reference.drawn);
+        let mut same = want.contains(ready);
+        for (tty, prefed) in others.iter_mut() {
+            tty.until(what, |_| true);
+            same &= state(prefed, &tty.drawn) == want;
         }
+        if same {
+            return;
+        }
+        if Instant::now() > deadline {
+            for (tty, prefed) in others.iter() {
+                assert_eq!(state(prefed, &tty.drawn), want, "{what}");
+            }
+            panic!("{what}: not {ready:?} in 20 s: {want}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// The viewers of a server's sessions that run now: the folders they have in koh's fux session.
-fn viewers(host: &Host) -> Vec<String> {
-    let all = names_in(host.sessions.parent().unwrap());
-    let viewers = all.into_iter().filter(|name| name.starts_with(".view."));
-    viewers.collect()
+#[test]
+fn a_redraw_leaves_each_terminal_as_the_sessions_is_and_its_next_bytes_act_alike() {
+    let host = Host::start("sess-redraw", &[]);
+    // On the main screen, text and a cursor in bold that the alternate screen saves; on that,
+    // modes, a scroll region, a red pen and a wrap that waits at a row's end. A key: what is
+    // written then wraps and scrolls in the region, and the main screen is back with its
+    // cursor. A key: the program ends.
+    let script = concat!(
+        "stty raw -echo; ",
+        "printf 'main-one\\r\\nmain-two\\r\\n\\033[1m\\033[3;4H\\033[?1049h'; ",
+        "printf '\\033[mon-alt\\033[?2004h\\033[?1002h\\033[2;10r\\033[31m\\033[5;1H%78sZQ' ''; ",
+        "head -c 1 >/dev/null; ",
+        "printf 'AB\\n\\n\\n\\n\\n\\n\\nCD\\033[?1049lback'; ",
+        "head -c 1 >/dev/null",
+    );
+    let mut one = host.session_with("redraw", &["--", "sh", "-c", script]);
+    one.until("the alternate screen", |tty| tty.drew(0, b"ZQ"));
+    // Each terminal attached since is drawn the screen: one as a new terminal is, and one
+    // that is on its alternate screen still, with other text, scroll region and pen (as one
+    // whose backlog was dropped, the program's leaving of it with it).
+    let mut two = host.session("redraw");
+    let mut three = host.session("redraw");
+    let away: &[u8] = b"old-main\x1b[?1049hold-alt\x1b[3;5r\x1b[44m";
+    same_state(
+        "the redraw",
+        &mut one,
+        &mut [(&mut two, b""), (&mut three, away)],
+        "ZQ",
+    );
+    // What either types is the session's, and the bytes all are shown act alike on each.
+    two.types(b"k");
+    same_state(
+        "back on the main screen",
+        &mut one,
+        &mut [(&mut two, b""), (&mut three, away)],
+        "back",
+    );
+    let (code, screen) = host.said("output", &["--session", "redraw"]);
+    assert!(
+        code == Some(0) && screen.contains("main-two") && screen.contains("back"),
+        "{screen}"
+    );
+    one.types(b"k");
+    assert_eq!(
+        (one.ends(), two.ends(), three.ends()),
+        (Some(0), Some(0), Some(0))
+    );
 }
 
-/// A program for a session that takes what is typed as it is typed, into the file `out`: it
-/// says READY once its terminal is raw, and then reads.
+/// A session's socket's first word, as `koh serve` says it (`Hello::Attach`, of 80 by 24), and
+/// then what is typed, each a frame of the socket's.
+fn attach_and_type(typed: &[u8]) -> Vec<u8> {
+    let size = ViewSize {
+        cols: 80,
+        rows: 24,
+        xpixel: 0,
+        ypixel: 0,
+    };
+    let hello = [vec![1], postcard::to_allocvec(&size).unwrap()].concat();
+    let typed = postcard::to_allocvec(&ViewInput::Bytes(typed.to_vec())).unwrap();
+    let frame = |body: &[u8]| [&(body.len() as u32).to_be_bytes()[..], body].concat();
+    [frame(&hello), frame(&typed)].concat()
+}
+
+/// The pid of `pid`'s parent.
+fn parent_of(pid: &str) -> String {
+    let ps = Command::new("ps").args(["-o", "ppid=", "-p", pid]).output();
+    String::from_utf8(ps.unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn a_session_that_ends_takes_away_its_own_socket_and_no_other() {
+    let host = Host::start("sess-own", &[]);
+    let socket = host.tmp.0.join("run/koh/sessions/own");
+    // A program that, once it is typed to, draws more than a client that takes nothing can be
+    // sent, and ends.
+    let script = "echo $$ > \"$0\"; read go; head -c 3000000 /dev/zero | tr '\\0' x";
+    let pid = host.tmp.0.join("pid");
+    let mut first = host.session_with("own", &["--", "sh", "-c", script, pid.to_str().unwrap()]);
+    let shell = KillPid::new(pid);
+    let old = parent_of(&shell.pid());
+    first.until("the session runs", |_| socket.exists());
+    drop(first);
+    // A client of the session's own that takes nothing: the session's end waits on it.
+    let mut stalled = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    stalled.write_all(&attach_and_type(b"go\n")).unwrap();
+    until("the program's end takes the socket away", || {
+        !socket.exists()
+    });
+    // Meanwhile a session of that name starts anew; and then the old one ends.
+    let mut tty = host.session("own");
+    let (_shell, _) = shell_of(&mut tty, &host.tmp.0.join("new.pid"));
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut taken = Vec::new();
+    stalled.read_to_end(&mut taken).unwrap();
+    until("the old session is gone", || !pid_running(&old));
+    // The new one's socket is its own still: it is there, and the session is found by it.
+    assert!(socket.exists());
+    assert_eq!(
+        host.said("sessions", &[]),
+        (Some(0), "own\tattached\n".into())
+    );
+    tty.types(b"exit\n");
+    assert_eq!(tty.ends(), Some(0));
+}
+
+#[test]
+fn first_attaches_at_once_start_one_program() {
+    let host = Host::start("sess-race", &[]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pids = runtime.block_on(async {
+        let mut clients = Vec::new();
+        for _ in 0..16 {
+            clients.push(host.client().await);
+        }
+        let asks = Connect {
+            size: ViewSize {
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+            },
+            term: String::new(),
+            argv: sh("echo pid-$$-; exec sleep 60"),
+            cwd: None,
+            session: Some("race".into()),
+            create: true,
+        };
+        // Sixteen clients ask at once to attach to a session that is not there; each is shown
+        // the pid of the program it attached to.
+        let mut attaching = tokio::task::JoinSet::new();
+        for client in clients {
+            let asks = Request::Connect(asks.clone());
+            attaching.spawn(async move {
+                let (send, mut recv) = client.request(&asks).await.unwrap();
+                let mut drawn = Vec::new();
+                loop {
+                    let next = recv_msg::<ViewOutput>(&mut recv, VIEW_FRAME);
+                    let next = tokio::time::timeout(Duration::from_secs(20), next).await;
+                    let ViewOutput::Bytes(bytes) = next.unwrap().unwrap() else {
+                        panic!("the program ended");
+                    };
+                    drawn.extend(bytes);
+                    let drawn = String::from_utf8_lossy(&drawn);
+                    if let Some(pid) = drawn.split("pid-").nth(1).and_then(|at| at.split_once('-'))
+                    {
+                        return (pid.0.to_string(), client, send, recv);
+                    }
+                }
+            });
+        }
+        let mut pids = std::collections::BTreeSet::new();
+        let mut attached = Vec::new();
+        while let Some(joined) = attaching.join_next().await {
+            let (pid, client, send, recv) = joined.unwrap();
+            pids.insert(pid);
+            attached.push((client, send, recv));
+        }
+        pids
+    });
+    for pid in &pids {
+        signal(pid, "-KILL");
+    }
+    // One program, which they share.
+    assert_eq!(pids.len(), 1, "{pids:?}");
+}
+
+/// A program that takes what is typed as it is typed, into the file `out`: it says READY once
+/// its terminal is raw, and then reads.
 fn reads_into(out: &Path) -> Vec<String> {
     let script = "stty raw -echo; echo READY; exec cat > \"$0\"";
     ["sh", "-c", script, out.to_str().unwrap()]
@@ -1099,577 +1173,81 @@ fn reads_into(out: &Path) -> Vec<String> {
         .to_vec()
 }
 
-/// `koh connect` in a terminal that answers what it is asked: a pane of fux's, in a session of
-/// the test's own, whose program `koh connect` is. The pane is the terminal, and its files say
-/// what a terminal would show: `screen`, `modes`, `cursor`, and which screen (`shown`).
-struct InPane(PathBuf);
-
-/// What a terminal says it is like: the files of its session, and what is in them.
-type Like<'a> = &'a [(&'a str, &'a str)];
-
-impl Drop for InPane {
-    fn drop(&mut self) {
-        signal(&holder_of(&self.0), "-KILL");
-    }
-}
-
-impl InPane {
-    /// A terminal `tag` of the colours and the keyboard's flags its session's files say, and
-    /// `koh connect` to the host in it.
-    fn connect(host: &Host, tag: &str, like: Like, asks: &[&str]) -> Self {
-        let root = host.tmp.0.join(tag);
-        let pane = root.join("fux/main/terminal");
-        fs::create_dir_all(root.join("fux")).unwrap();
-        for (name, text) in like {
-            fs::write(root.join("fux").join(name), text).unwrap();
+#[tokio::test(flavor = "multi_thread")]
+async fn koh_connect_lets_its_terminal_go_when_it_returns() {
+    let door = Door::open("lets-go", ServeOptions::default()).await;
+    let (tty, theirs) = InTerminal::pty();
+    let output = theirs.try_clone().unwrap();
+    let opts = koh::client::ConnectOptions {
+        argv: sh("exit 5"),
+        ..Default::default()
+    };
+    let ended = door.client().await.connect_terminal(opts, theirs, output);
+    assert_eq!(ended.await.unwrap(), 5);
+    // No thread of koh's has the terminal still: it is hung up, as a terminal nobody has is.
+    let mut drawn = [0; 4096];
+    let read = loop {
+        match (&tty).read(&mut drawn) {
+            Ok(1..) => {}
+            other => break other,
         }
-        let mut start = host.koh(&["fux", "start", pane.to_str().unwrap(), "--"]);
-        start.args([env!("CARGO_BIN_EXE_koh"), "connect", &host.id]);
-        start.args(["--direct", &host.addr()]).args(asks);
-        start.env("XDG_RUNTIME_DIR", &root).env("COLUMNS", "80");
-        let started = start.env("LINES", "24").output().unwrap();
-        assert!(started.status.success(), "{started:?}");
-        InPane(pane)
-    }
-
-    fn says(&self, what: &str) -> String {
-        fs::read_to_string(self.0.join(what)).unwrap_or_default()
-    }
-
-    /// Whether the terminal is as a program finds one: the main screen, nothing asked of it
-    /// (no mouse, no pastes marked), the cursor shown.
-    fn is_put_back(&self) -> bool {
-        let main =
-            fs::read_link(self.0.join("shown")).is_ok_and(|shown| shown == Path::new("main"));
-        main && self.says("modes").trim().is_empty() && self.says("cursor").contains("shown")
-    }
-
-    fn types(&self, keys: &[u8]) {
-        let mut typed = fuxix::open(self.0.join("in"), true).unwrap();
-        typed.write_all(keys).unwrap();
-    }
-
-    /// `koh connect`'s process number, once its `status` says it, and how it ended once it
-    /// has (`state`).
-    fn pid(&self) -> String {
-        let pid = || {
-            let status = self.says("status");
-            let pid = status.lines().find_map(|line| line.strip_prefix("pid "));
-            pid.filter(|pid| pid.parse::<u32>().is_ok())
-                .map(String::from)
-        };
-        until("the terminal's status names koh", || pid().is_some());
-        pid().unwrap_or_default()
-    }
-
-    fn ends(&self) -> String {
-        let state = || self.says("state").trim().to_string();
-        until("koh connect ends", || {
-            !["", "running"].contains(&state().as_str())
-        });
-        state()
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_is_a_pane_kept_by_koh_hold_and_shown_by_a_viewer_on_the_server() {
-    let host = Host::start("pane", &[]);
-    let client = host.client().await;
-    let sleeps = ["sleep".to_string(), "30".into()];
-    let (_send, _from, attached) = attach(&client, asks(None, &sleeps)).await.unwrap();
-    // The session is a folder in koh's own fux session, beneath its state, which it printed;
-    // its run is the one its holder wrote there.
-    let state = fs::canonicalize(host.tmp.0.join("run/koh")).unwrap();
-    assert_eq!(host.sessions, state.join("fux/koh-sessions"));
-    let (pane, server) = (
-        host.pane(&attached.name),
-        host.served.as_ref().unwrap().server.id(),
-    );
-    assert_eq!(fux::run_of(&pane), Some(attached.run));
-    // Its holder is this binary under the word `hold`, with the lock on the folder: fux's proof
-    // that it lives. It is no child of `koh serve`. Its viewer is this binary too, a child of
-    // `koh serve`.
-    let words = |pid: &str| {
-        let args = ps(pid, "args=");
-        let words = args.split_whitespace().take(2).map(String::from);
-        words.collect::<Vec<_>>()
     };
-    let holder = holder_of(&pane);
-    assert_eq!(words(&holder), [env!("CARGO_BIN_EXE_koh"), "hold"]);
-    assert_ne!(ps(&holder, "ppid="), server.to_string());
-    assert!(fs::File::open(&pane).unwrap().try_lock_shared().is_err());
-    until("the viewer is there", || viewers(&host).len() == 1);
-    let viewer = viewers(&host)[0].trim_start_matches(".view.").to_string();
-    assert_eq!(words(&viewer), [env!("CARGO_BIN_EXE_koh"), "view-session"]);
-    assert_eq!(ps(&viewer, "ppid="), server.to_string());
-    client.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sessions_are_capped_and_the_oldest_ended_one_makes_room() {
-    let host = Host::start("capped", &["--max-sessions", "3"]);
-    let client = host.client().await;
-    let run = |who: u64, script: &str| {
-        let asks = Attach {
-            client: who,
-            ..asks(None, &sh(script))
-        };
-        attach(&client, asks)
-    };
-    // Two sessions that have ended, the older first, and one that runs.
-    for who in [1, 2] {
-        let (_send, mut from, _) = run(who, "exit 0").await.unwrap();
-        assert_eq!(drawn(&mut from).await, Some(0));
-    }
-    let _third = run(3, "exec sleep 30").await.unwrap();
-    // A new one takes the place of the oldest that ended, and not of the newer.
-    let _fourth = run(4, "exec sleep 30").await.unwrap();
-    until("the oldest ended one made room", || {
-        names_in(&host.sessions) == ["2", "3", "4"]
-    });
-    let _fifth = run(5, "exec sleep 30").await.unwrap();
-    // (Named by the first free number, as every session given no name is.)
-    until("the other ended one made room", || {
-        names_in(&host.sessions) == ["1", "3", "4"]
-    });
-    // With all running there is no room: the client is told the server is busy, and nothing
-    // starts.
-    let err = run(6, "exec sleep 30").await.unwrap_err();
     assert!(
-        err.code == Exit::BUSY && err.message.contains("--max-sessions"),
-        "{err:?}"
+        !matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "{read:?}"
     );
-    assert_eq!(names_in(&host.sessions), ["1", "3", "4"]);
-    client.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_attach_ends_with_its_stream_and_its_viewer_is_gone_before_its_folder() {
-    let host = Host::start("ends", &[]);
-    let client = host.client().await;
-    // A client that stops reading its stream and keeps its connection, under a program that
-    // draws nothing more and with more typed than the program reads: the server waits on
-    // neither end for it. The attach ends, and its viewer goes.
-    let deaf = sh("stty -echo; echo READY; exec sleep 300");
-    let (mut send, mut from, attached) = attach(&client, asks(None, &deaf)).await.unwrap();
-    until("the program is ready", || {
-        screen(&host.pane(&attached.name)).contains("READY")
-    });
-    // (Four megabytes, or until what is typed waits: a message not taken in a second.)
-    let pasted = ViewInput::Bytes(vec![b'p'; 8 << 10]);
-    for _ in 0..512 {
-        let sent = send_msg(&mut send, &pasted, VIEW_FRAME);
-        match tokio::time::timeout(Duration::from_secs(1), sent).await {
-            Ok(Ok(())) => {}
-            _ => break,
-        }
-    }
-    assert_eq!(viewers(&host).len(), 1);
-    from.stop(0u32.into()).unwrap();
-    until("the viewer of a stream that was stopped is gone", || {
-        viewers(&host).is_empty()
-    });
-    // A viewer that does not leave in its second (stopped, here) is killed and waited for
-    // before its folder goes: when the folder is gone, so is the process.
-    client.close().await;
-    let mut tty = host.attach(&["--session", "z"], &[]);
-    tty.until("the viewer is there", |_| viewers(&host).len() == 1);
-    let viewer = viewers(&host)[0].trim_start_matches(".view.").to_string();
-    signal(&viewer, "-STOP");
-    tty.types(b"\x1d.");
-    assert_eq!(tty.ends(), Some(0));
-    until("the stopped viewer's folder is gone", || {
-        viewers(&host).is_empty()
-    });
-    assert_eq!(ps(&viewer, "stat="), "", "the viewer outlived its folder");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_new_attach_ends_the_clients_older_stream_first_and_is_to_the_run_it_names() {
-    let host = Host::start("older", &[]);
-    let client = host.client().await;
-    let out = host.tmp.0.join("out");
-    let (mut older, mut old, attached) = attach(&client, asks(None, &reads_into(&out)))
-        .await
-        .unwrap();
-    let pane = host.pane(&attached.name);
-    until("the program is ready", || screen(&pane).contains("READY"));
-    until("the older stream's viewer is there", || {
-        viewers(&host).len() == 1
-    });
-    let viewer = viewers(&host);
-    let typed = |keys: &[u8]| ViewInput::Bytes(keys.to_vec());
-    send_msg(&mut older, &typed(b"aaaa"), VIEW_FRAME)
-        .await
-        .unwrap();
-    // (Typed, and not on its way: what a stream has not typed when it is ended may be lost.)
-    until("the program has read the older stream's bytes", || {
-        fs::read(&out).unwrap_or_default() == b"aaaa"
-    });
-    // The same client attaches anew to the run. Once it is answered the older stream's viewer
-    // has left, and its stream has ended without a last word: it was cut, not ended.
-    let again = Attach {
-        run: Some(attached.run),
-        ..asks(Some(&attached.name), &[])
-    };
-    let (mut newer, _from, _) = attach(&client, again.clone()).await.unwrap();
-    assert!(
-        viewers(&host).iter().all(|now| !viewer.contains(now)),
-        "{:?}",
-        viewers(&host)
-    );
-    assert_eq!(drawn(&mut old).await, None);
-    send_msg(&mut newer, &typed(b"bbbb"), VIEW_FRAME)
-        .await
-        .unwrap();
-    until("the program has read both", || {
-        fs::read(&out).unwrap_or_default() == b"aaaabbbb"
-    });
-    // Asked for a run the name has not, a client is answered with none, and nothing it says of
-    // its terminal is written for a session that only has the name.
-    let keyboard = host.sessions.parent().unwrap().join("keyboard");
-    let other = Attach {
-        run: Some(attached.run ^ 1),
-        keyboard: 9,
-        ..again
-    };
-    let err = attach(&client, other).await.unwrap_err();
-    assert_eq!(err.code, Exit::NOT_FOUND, "{err:?}");
-    assert!(
-        err.message.contains("another run has the session's name 1"),
-        "{err:?}"
-    );
-    assert_eq!(fs::read_to_string(keyboard).unwrap(), "0\n");
-    client.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_connect_with_no_name_is_to_the_newest_session_that_lives() {
-    let host = Host::start("newest", &[]);
-    let client = host.client().await;
-    // `first` and `second` run on; `third`, started after them, has ended. (`status` times
-    // that are the same go by name, which is the order they were started in.)
-    let sleeps = ["sleep".to_string(), "100".into()];
-    for name in ["first", "second"] {
-        attach(&client, asks(Some(name), &sleeps)).await.unwrap();
-    }
-    attach(&client, asks(Some("third"), &sh("exit 0")))
-        .await
-        .unwrap();
-    let third = || fs::File::open(host.pane("third")).unwrap();
-    until("third has ended", || third().try_lock_shared().is_ok());
-    let nameless = Attach {
-        new: false,
-        ..asks(None, &[])
-    };
-    assert_eq!(attach(&client, nameless).await.unwrap().2.name, "second");
-    client.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_client_that_says_what_no_client_says_is_refused_or_loses_its_stream() {
-    let host = Host::start("says", &[]);
-    let client = host.client().await;
-    let session = host.sessions.parent().unwrap().to_path_buf();
-    let sleeps = ["sleep".to_string(), "100".into()];
-    // What a client says of its terminal is a name and three colours: anything else is refused
-    // before a session is started or a file written.
-    let not_said: [fn(&mut Attach); 7] = [
-        |asks| asks.term = "xterm\n256".into(),
-        |asks| asks.term = "x".repeat(65),
-        |asks| asks.colours = "layout #000000\n".into(),
-        |asks| asks.colours = "background #1c1c1c\n../../told #000000\n".into(),
-        |asks| asks.colours = "background #1c1c1c\n".repeat(4),
-        |asks| asks.colours = "cursor #000000\n".repeat(4),
-        |asks| asks.colours = "cursor #000000\r\n".into(),
-    ];
-    for not_said in not_said {
-        let mut asks = asks(None, &sleeps);
-        not_said(&mut asks);
-        let err = attach(&client, asks.clone()).await.unwrap_err();
-        assert_eq!(err.code, Exit::USAGE, "{asks:?}");
-    }
-    // And an attach that is refused for another reason changes nothing: what it says of its
-    // terminal is written once it will be shown a session, and not before. A run of no
-    // session, a name there is no session of; and a program that cannot be started leaves no
-    // session's name behind, with a name or without one.
-    let told = Attach {
-        keyboard: 9,
-        colours: "foreground #aabbcc\n".into(),
-        ..asks(None, &sleeps)
-    };
-    let none = ["/no/such/koh-test-program".to_string()];
-    let refused = [
-        (Some(1), None, &sleeps[..], Exit::USAGE),
-        (Some(1), Some("nosuch"), &sleeps[..], Exit::NOT_FOUND),
-        (None, Some("dead"), &none[..], Exit::CANNOT_START),
-        (None, None, &none[..], Exit::CANNOT_START),
-    ];
-    for (run, name, program, code) in refused {
-        let asks = Attach {
-            run,
-            name: name.map(String::from),
-            new: run.is_none() && name.is_none(),
-            argv: program.to_vec(),
-            ..told.clone()
-        };
-        let err = attach(&client, asks.clone()).await.unwrap_err();
-        assert_eq!(err.code, code, "{asks:?}: {err:?}");
-        assert_eq!(names_in(&host.sessions), [""; 0], "{err:?}");
-        let told = ["keyboard", "colours"].map(|file| session.join(file).exists());
-        assert!(code == Exit::CANNOT_START || told == [false; 2], "{err:?}");
-    }
-    // On the stream a client types and tells its terminal's size, a message of 16 KiB at most:
-    // one that is longer ends the stream, with nothing of it typed.
-    let (mut send, mut from, _) = attach(&client, asks(None, &sleeps)).await.unwrap();
-    let long = ViewInput::Bytes(vec![b'x'; VIEW_FRAME + 1]);
-    send_msg(&mut send, &long, MAX_CHUNK).await.unwrap();
-    let ended = tokio::time::timeout(Duration::from_secs(20), drawn(&mut from)).await;
-    assert_eq!(ended.expect("the stream lived on"), None);
-    until("its viewer is gone", || viewers(&host).is_empty());
-    client.close().await;
+    door.shut().await;
 }
 
 #[test]
-fn the_exit_code_is_the_programs_and_not_zero_without_one() {
+fn the_exit_code_is_the_programs() {
     let host = Host::start("code", &[]);
-    // The program's status; of one a signal ended, 128 and the signal; of one whose holder was
-    // killed, which left `state` at `running` with no lock, 1 and no 0. An ended session stays,
-    // and a later client is shown the same and ends the same.
-    let ends = [
-        ("1", "exit 7", 7),
-        ("2", "kill -9 $$", 137),
-        ("3", "echo SHOWN; exec sleep 30", 1),
-    ];
-    for (name, script, code) in ends {
-        let mut tty = host.attach(&["--new"], &sh(script));
-        if code == 1 {
-            tty.until("the session is shown", |tty| tty.drew(0, b"SHOWN"));
-            signal(&holder_of(&host.pane(name)), "-KILL");
-        }
-        assert_eq!(tty.ends(), Some(code), "{script}");
-        assert_eq!(host.attach(&["--session", name], &[]).ends(), Some(code));
+    // The program's status; of one a signal ended, 128 and the signal.
+    for (script, code) in [("exit 7", 7), ("kill -9 $$", 137)] {
+        assert_eq!(host.attach(&sh(script)).ends(), Some(code), "{script}");
     }
-    assert_eq!(viewers(&host), [""; 0]);
-}
-
-#[test]
-fn koh_connect_asks_its_terminal_what_it_is_like_and_puts_it_back_however_it_ends() {
-    let host = Host::start("terminal", &[]);
-    let session = host.sessions.parent().unwrap().to_path_buf();
-    // A program that takes the alternate screen, the mouse and pastes marked, and hides the cursor.
-    let modes = r"printf '\033[?1049h\033[?1002h\033[?1006h\033[?2004h\033[?25l\033[5;5HMODES-%s' ON; exec sleep 600";
-    let like = [
-        ("colours", "foreground #d0d0d0\nbackground #1c1c1c\n"),
-        ("keyboard", "5\n"),
-    ];
-    // A terminal that says its colours and takes the keyboard's flags 1 and 4 is asked before
-    // anything was dialled, and its answers are in the server's session, where the programs of
-    // its panes are answered from; one that knows neither tells no colours (the file is as it
-    // was) and has the plain keyboard. Told to end, hung up as by a terminal that is closed, or
-    // left by its user, koh puts the terminal back before it goes, and the session runs on.
-    let starts = ["--session", "s", "--", "sh", "-c", modes];
-    let ways: [(Like, &[&str], &str, &str); 3] = [
-        (&like, &starts, "-TERM", "5\n"),
-        (&[], &starts[..2], "-HUP", "0\n"),
-        (&[], &starts[..2], "", "0\n"),
-    ];
-    for (n, (like_it, asks, how, keyboard)) in ways.into_iter().enumerate() {
-        let terminal = InPane::connect(&host, &format!("t{n}"), like_it, asks);
-        until("the terminal shows the program, its modes on", || {
-            terminal.says("shown/screen").contains("MODES-ON")
-                && terminal.says("modes").contains("mouse")
-        });
-        let told = |file: &str| fs::read_to_string(session.join(file)).unwrap();
-        assert_eq!(
-            (told("colours"), told("keyboard")),
-            (like[0].1.into(), keyboard.into())
-        );
-        match how {
-            "" => terminal.types(b"\x1d."),
-            how => signal(&terminal.pid(), how),
-        }
-        assert_eq!(terminal.ends(), "exited 0", "{how}");
-        until("the terminal is put back", || terminal.is_put_back());
-    }
-    // The session's program was typed nothing, by any of the three, and no viewer is left.
-    assert_eq!(screen(&host.pane("s")).trim(), "MODES-ON");
-    until("the viewers are gone", || viewers(&host).is_empty());
-}
-
-#[test]
-fn a_sessions_program_is_told_the_terminals_colours_and_has_its_keys_in_the_form_it_asked_for() {
-    let host = Host::start("told", &[]);
-    // A program that asks its terminal for its background and, having set the keyboard's
-    // first flag, which flags are in force; and then writes all it reads into `out`.
-    let asks = r#"stty raw -echo; printf '\033]11;?\033\\\033[>1u\033[?u'; exec cat > "$0""#;
-    // In a terminal that tells no colours and does not know the kitty keyboard protocol, the
-    // program is told that no flag is in force, and no colour; Escape, typed, is the one byte.
-    // In one that says its colours and takes the keyboard's flags, the program is told the
-    // background and that its flag is in force; and Escape, which such a terminal sends in the
-    // protocol's form once the flag is set there, reaches the program in that form.
-    let like = [
-        ("colours", "foreground #d0d0d0\nbackground #1c1c1c\n"),
-        ("keyboard", "5\n"),
-    ];
-    let terminals: [(&str, Like, &str, &[u8]); 2] = [
-        ("plain", &[], "\x1b[?0u", b"\x1b"),
-        (
-            "kitty",
-            &like,
-            "\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\\x1b[?1u",
-            b"\x1b[27u",
-        ),
-    ];
-    for (tag, like, told, escape) in terminals {
-        let out = host.tmp.0.join(format!("{tag}.out"));
-        let program = [
-            "--session",
-            tag,
-            "--",
-            "sh",
-            "-c",
-            asks,
-            out.to_str().unwrap(),
-        ];
-        let terminal = InPane::connect(&host, tag, like, &program);
-        let read = || fs::read(&out).unwrap_or_default();
-        until("the program is told what its terminal is", || {
-            read() == told.as_bytes()
-        });
-        // A program on the main screen is drawn on the terminal's alternate screen.
-        let shown = || fs::read_link(terminal.0.join("shown")).unwrap_or_default();
-        until("the viewer draws on the alternate screen", || {
-            shown() == Path::new("alt")
-        });
-        if tag == "kitty" {
-            until("the flag is set in the client's terminal", || {
-                terminal.says("modes").contains("keys1")
-            });
-        }
-        terminal.types(escape);
-        let typed = [told.as_bytes(), escape].concat();
-        until("Escape is typed in the form it asked for", || {
-            read() == typed
-        });
-        // koh's key leaves in that form too, and the terminal is as it was.
-        if tag == "kitty" {
-            terminal.types(b"\x1b[93;5u.");
-            assert_eq!(terminal.ends(), "exited 0");
-            until("the terminal is put back", || {
-                terminal.is_put_back() && !terminal.says("modes").contains("keys")
-            });
-            assert_eq!(read(), typed);
-        }
-    }
-}
-
-#[test]
-fn a_terminal_that_answers_nothing_is_asked_once_and_one_that_answers_in_pieces_is_heard() {
-    let mut host = Host::start("late", &[]);
-    let session = host.sessions.parent().unwrap().to_path_buf();
-    let out = host.tmp.0.join("out");
-    let asked = |tty: &InTerminal| tty.drawn.windows(3).filter(|s| s == b"\x1b[c").count();
-    // A terminal that answers nothing: koh waits a second for it, and goes on with the plain
-    // keyboard and no colours.
-    let mut tty = host.attach(&["--session", "s"], &reads_into(&out));
-    tty.answers = false;
-    tty.until("it is asked", |tty| tty.drew(0, b"\x1b[c"));
-    // (From when the test read the question, which can be well after koh asked it: half the
-    // second, so that a reader late by up to that cannot fail a koh that waits it whole.)
-    let began = Instant::now();
-    tty.until("the program is ready", |tty| tty.drew(0, b"READY"));
-    assert!(
-        began.elapsed() >= Duration::from_millis(500),
-        "{:?}",
-        began.elapsed()
-    );
-    assert_eq!(fs::read_to_string(session.join("keyboard")).unwrap(), "0\n");
-    assert!(!session.join("colours").exists());
-    // What it sends after the wait was typed, whatever its form: koh looks for no answer in
-    // it, and drops none of it. (An answer that comes late is typed into the session so, once.)
-    let late = b"\x1b[?5u\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\\x1b[?62;4c\x1b]1hello\x07x";
-    tty.types(late);
-    until("what has an answer's form is typed, to the byte", || {
-        fs::read(&out).unwrap_or_default() == late
-    });
-    assert_eq!(fs::read_to_string(session.join("keyboard")).unwrap(), "0\n");
-    assert!(!session.join("colours").exists());
-    // The server goes and comes back: koh dials again and attaches again, and asks its
-    // terminal nothing again. (So a terminal that answers nothing costs its second once.)
-    host.stop();
-    tty.until("link down", |tty| tty.drew(0, b"no link"));
-    host.serve();
-    tty.types(b"y");
-    tty.until("typed on return", |_| {
-        fs::read(&out).unwrap_or_default() == [&late[..], b"y"].concat()
-    });
-    assert_eq!(asked(&tty), 1);
-    // A terminal that answers in pieces, within the wait: its flags, a colour cut in two, and
-    // what it is, cut in two, with a key right after it. The answers are heard, and the key
-    // is the session's first. (The pauses are for the pieces to come in reads of their own;
-    // together they are the easier test.)
-    let out = host.tmp.0.join("out.pieces");
-    let mut slow = host.attach(&["--session", "p"], &reads_into(&out));
-    slow.answers = false;
-    slow.until("it is asked", |tty| tty.drew(0, b"\x1b[c"));
-    for piece in [
-        &b"\x1b[?5u\x1b]11;rgb:12"[..],
-        b"34/abcd/00ff\x1b\\\x1b[?6",
-        b"2;4cz",
-    ] {
-        slow.types(piece);
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    slow.until("the program is ready", |tty| tty.drew(0, b"READY"));
-    assert_eq!(fs::read_to_string(session.join("keyboard")).unwrap(), "5\n");
-    assert_eq!(
-        fs::read_to_string(session.join("colours")).unwrap(),
-        "background #12ab00\n"
-    );
-    until("the key after its answers is typed", || {
-        fs::read(&out).unwrap_or_default() == b"z"
-    });
 }
 
 #[test]
 fn what_was_typed_before_the_key_that_leaves_is_typed() {
     let host = Host::start("before", &[]);
     // What is typed right before `Ctrl-] .`, in one write with it (a paste and the key, a fast
-    // hand): koh leaves, and the session has it, all of it and in its order. More than a pty
+    // hand): koh leaves, and the program has it, all of it and in its order. More than a pty
     // holds at once (a kilobyte on macOS), so that the last of it waits on the server for the
-    // viewer to read what is before it, while the client is leaving; and less than the second
+    // program to read what is before it, while the client is leaving; and less than the second
     // koh gives that on its way out may type on a slow machine (README: "it has a second for
     // that"; at 40 KB a macOS runner typed some 35 KB in it).
     let typed: Vec<u8> = (0..1500)
         .flat_map(|n| format!("{n:07}\n").into_bytes())
         .collect();
+    // (The program is hung up as koh leaves: this one ignores that, to write what it read.)
     let out = host.tmp.0.join("out");
-    let mut tty = host.attach(&["--session", "s"], &reads_into(&out));
+    let mut program = reads_into(&out);
+    program[2] = format!("trap '' HUP; {}", program[2]);
+    let mut tty = host.attach(&program);
     tty.until("the program is ready", |tty| tty.drew(0, b"READY"));
     tty.types(&[&typed[..], b"\x1d."].concat());
     assert_eq!(tty.ends(), Some(0));
     until("the program has read all that was typed", || {
         fs::read(&out).unwrap_or_default() == typed
     });
-    until("the viewer is gone", || viewers(&host).is_empty());
 }
 
 // (Linux only: on macOS CI the terminal went on taking and this never came to hold what is unread.)
 #[cfg(target_os = "linux")]
 #[test]
-fn a_session_that_ends_with_typing_unread_ends_for_its_client_at_once() {
+fn a_program_that_ends_with_typing_unread_ends_for_its_client_at_once() {
     let host = Host::start("unread", &[]);
-    // A program that reads nothing, with more typed meanwhile than its pane takes, so that the
-    // viewer's own terminal holds what the viewer has not read; and it ends. The viewer has
-    // left when the server looks for that, and nothing waits a second for a viewer that is
-    // gone to read it: the client has the program's status then.
+    // A program that reads nothing, with more typed meanwhile than its pty takes, so that the
+    // pty holds what the program has not read; and it ends. The program has ended when the
+    // server looks for that, and nothing waits a second for a program that is gone to read
+    // it: the client has the program's status then.
     let gate = host.tmp.0.join("gate");
-    let script = "stty -echo; echo READY; until [ -e \"$0\" ]; do sleep 0.05; done; exit 42";
+    // (Raw: a pty that is canonical drops what does not fit, and takes on.)
+    let script = "stty raw -echo; echo READY; until [ -e \"$0\" ]; do sleep 0.05; done; exit 42";
     let program = ["sh", "-c", script, gate.to_str().unwrap()].map(String::from);
-    let mut tty = host.attach(&["--session", "s"], &program);
+    let mut tty = host.attach(&program);
     tty.until("the program is ready", |tty| tty.drew(0, b"READY"));
-    let state = || fs::read_to_string(host.pane("s").join("state")).unwrap_or_default();
     let (burst, mut over, mut full, ready) = (vec![b'x'; 64 << 10], None, 0, Instant::now());
     let ended = loop {
         // (As much as the terminal takes, and nothing once koh is gone; what koh draws is read.)
@@ -1682,6 +1260,7 @@ fn a_session_that_ends_with_typing_unread_ends_for_its_client_at_once() {
         }
         if full == 100 {
             fs::write(&gate, "").unwrap();
+            over = Some(Instant::now());
         }
         let setup = ready.elapsed() < Duration::from_secs(10) || full >= 100;
         assert!(
@@ -1692,9 +1271,6 @@ fn a_session_that_ends_with_typing_unread_ends_for_its_client_at_once() {
         while let Ok(n @ 1..) = tty.tty().read(&mut drawn) {
             tty.drawn.extend_from_slice(&drawn[..n]);
         }
-        if over.is_none() && state().starts_with("exited") {
-            over = Some(Instant::now());
-        }
         if let Some(ended) = tty.koh.try_wait().unwrap() {
             break ended.code();
         }
@@ -1702,8 +1278,9 @@ fn a_session_that_ends_with_typing_unread_ends_for_its_client_at_once() {
         std::thread::sleep(Duration::from_millis(2));
     };
     assert_eq!(ended, Some(42));
-    // From the program's end to koh's, well under the second that was waited; and koh never
-    // said that there was no link: there was one, and the session's last word on it.
+    // From the program's end (it looks for the gate every 50 ms) to koh's, well under the
+    // second that was waited; and koh never said that there was no link: there was one, and
+    // the program's last word on it.
     let after = over.map(|over| over.elapsed());
     assert!(
         after.is_some_and(|after| after < Duration::from_millis(800)),
@@ -1717,8 +1294,7 @@ fn koh_connect_started_on_a_terminal_that_takes_nothing_ends_when_it_is_told_to(
     let host = Host::start("stalled-first", &[]);
     let (config, runtime) = (host.tmp.0.join("cli_cfg"), host.tmp.0.join("crun"));
     // A terminal that takes nothing from before koh starts (another program has filled it,
-    // and nobody reads): koh cannot ask it what it is like, and waits for nothing to do so.
-    // Told to end, it ends, each of the three ways: told as soon as it has made the terminal
+    // and nobody reads). Told to end, it ends, each of the three ways: told as soon as it has made the terminal
     // raw (it echoes no more), as a rule before anything is drawn. (koh has no controlling terminal here;
     // a shell's child has one and is not its controlling process: koh's code runs alike in
     // both. macOS ends a controlling process only once its terminal takes what waits.)
@@ -1730,8 +1306,7 @@ fn koh_connect_started_on_a_terminal_that_takes_nothing_ends_when_it_is_told_to(
             .stdout(theirs.try_clone().unwrap());
         let _fills = Waits(fills.spawn().unwrap());
         InTerminal::takes_no_more(&theirs);
-        let name = how.trim_start_matches('-');
-        let asks = [&host.id, "--direct", &host.addr(), "--session", name];
+        let asks = [&host.id, "--direct", &host.addr()];
         let mut stty = Command::new("stty");
         stty.arg("-a").stdin(theirs.try_clone().unwrap());
         let mut koh = InTerminal::connect_on((tty, theirs), &config, &runtime, &asks, false);
@@ -1761,13 +1336,13 @@ fn koh_connect_ends_when_it_is_told_to_though_its_terminal_takes_nothing() {
         ("-INT", 130, true), // (told while it waits: it ends as it was told to, not as it was left)
         ("", 0, true),
     ];
-    for (n, (how, code, left)) in rows.into_iter().enumerate() {
+    for (how, code, left) in rows {
         // (Every cell of another colour than the one before it: a screen of it is many bytes.)
         let draws = r"while :; do printf '\033[31mfl\033[32moo\033[33md-\033[34mof\033[35m-l\033[36min\033[37mes'; done";
         let flood = ["sh", "-c", draws].map(String::from);
-        let (pty, asks) = (InTerminal::pty(), ["--session", &format!("s{n}")]);
+        let pty = InTerminal::pty();
         let slave = pty.1.try_clone().unwrap();
-        let mut tty = host.attach_on(pty, &asks, &flood, false); // (not its: see above)
+        let mut tty = host.attach_on(pty, &flood, false); // (not its: see above)
         tty.until("the flood is drawn", |tty| {
             tty.drawn.windows(2).any(|drawn| drawn == b"es")
         });
@@ -1795,62 +1370,8 @@ fn koh_connect_ends_when_it_is_told_to_though_its_terminal_takes_nothing() {
     }
 }
 
-// ---- the three commands: `koh sessions`, `koh output`, `koh wait --session` ---------------------
-
-/// A shell for a session that marks its prompts and its commands as fux reads them (OSC 133):
-/// bash, as Linux and macOS have it (3.2 there, which has no `PS0`). Its prompt says how the
-/// command before it ended (`D;$?`), where the prompt begins (`A`) and where what is typed does
-/// (`B`); a `DEBUG` trap says where a command's output begins (`C`), once for each simple
-/// command, so a test types one at a time.
-fn marking_shell(host: &Host) -> Vec<String> {
-    let rc = host.tmp.0.join("marks.bashrc");
-    let prompt = r"PS1='\[\e]133;D;$?\a\e]133;A\a\]$ \[\e]133;B\a\]'";
-    let output = r#"trap 'printf "\033]133;C\007"' DEBUG"#;
-    fs::write(&rc, format!("{prompt}\n{output}\n")).unwrap();
-    [
-        "bash",
-        "--noprofile",
-        "--rcfile",
-        rc.to_str().unwrap(),
-        "-i",
-    ]
-    .map(String::from)
-    .to_vec()
-}
-
 fn sh(script: &str) -> Vec<String> {
     ["sh", "-c", "--", script].map(String::from).to_vec()
-}
-
-impl Host {
-    /// One of the client's `koh` commands about this server, run to its end: how it ended,
-    /// what it printed and what it said.
-    fn asked(&self, command: &str, args: &[&str]) -> (Option<i32>, String, String) {
-        let mut koh = self.koh(&[command, &self.id, "--direct", &self.addr()]);
-        koh.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let said = koh.output().unwrap();
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        (said.status.code(), text(&said.stdout), text(&said.stderr))
-    }
-
-    /// `koh wait` for the session `s` of this server, started, with whatever else it is told.
-    fn waits(&self, more: &[&str]) -> Waits {
-        let mut koh = self.koh(&["wait", &self.id, "--direct", &self.addr()]);
-        koh.args(["--session", "s"])
-            .args(more)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        Waits(koh.spawn().unwrap())
-    }
-
-    fn session(&self, name: &str, program: &[String], ready: &str) -> PathBuf {
-        let mut tty = self.attach(&["--session", name], program);
-        let pane = self.pane(name);
-        tty.until(ready, |_| screen(&pane).contains(ready));
-        tty.types(b"\x1d.");
-        assert_eq!(tty.ends(), Some(0));
-        pane
-    }
 }
 
 /// A `koh wait` that runs. It is killed if the test lets go of it before it has ended.
@@ -1863,605 +1384,6 @@ impl Drop for Waits {
     }
 }
 
-impl Waits {
-    fn ended(&mut self) -> bool {
-        self.0.try_wait().unwrap().is_some()
-    }
-
-    /// Once it has ended: its exit code, what it printed and what it said.
-    fn said(&mut self) -> (Option<i32>, String, String) {
-        let (code, mut printed, mut said) =
-            (self.0.wait().unwrap().code(), String::new(), String::new());
-        let _ = self.0.stdout.take().unwrap().read_to_string(&mut printed);
-        let _ = self.0.stderr.take().unwrap().read_to_string(&mut said);
-        (code, printed, said)
-    }
-}
-
-#[test]
-fn sessions_lists_what_the_folders_say() {
-    let host = Host::start("list", &[]);
-    // Three sessions: one that lives, with a shell that marks its commands and a client; one
-    // whose program has ended; one whose holder was killed, so that nothing says how it ended.
-    let mut live = host.attach(&["--session", "live"], &marking_shell(&host));
-    let pane = host.pane("live");
-    until("the shell has its prompt", || screen(&pane).contains('$'));
-    assert_eq!(
-        host.attach(&["--session", "done"], &sh("exit 7")).ends(),
-        Some(7)
-    );
-    let mut dead = host.attach(&["--session", "dead"], &marking_shell(&host));
-    let killed = host.pane("dead");
-    until("the third has its prompt", || screen(&killed).contains('$'));
-    fs::write(killed.join("in"), "sleep 30\n").unwrap();
-    let marks = || fs::read_to_string(killed.join("marks")).unwrap_or_default();
-    until("its command runs", || marks().ends_with(" output\n"));
-    signal(&holder_of(&killed), "-KILL");
-    assert_eq!(dead.ends(), Some(1));
-    // One a holder that is gone left with a tab in its title is printed with `?`, as a job's
-    // command: the title is the last field.
-    fs::write(killed.join("title"), "a\tb\n").unwrap();
-    // A line a session, the oldest first, its fields after one tab each: name, attached or
-    // detached, state, busy or idle, exit=N or exit=-, COLSxROWS, and the title.
-    let list = || -> Vec<String> {
-        let (code, list, said) = host.asked("sessions", &[]);
-        assert_eq!(code, Some(0), "{said}");
-        list.lines().map(|line| line.replace('\t', "|")).collect()
-    };
-    let gate = host.tmp.0.join("gate");
-    let waits = format!(
-        "sh -c 'until [ -e {} ]; do sleep 0.1; done; exit 5'\n",
-        gate.display()
-    );
-    // (The server tells a client its session's end before it lets go of the client's place.)
-    until("the two that ended are detached", || {
-        list()
-            .iter()
-            .skip(1)
-            .all(|line| line.contains("|detached|"))
-    });
-    let listed = list();
-    let starts = [
-        "live|attached|running|idle|",
-        "done|detached|exited 7|idle|exit=-|",
-        "dead|detached|ended|idle|",
-    ];
-    let ends = ["|80x24|", "|80x24|", "|80x24|a?b"];
-    assert_eq!(listed.len(), 3, "{listed:?}");
-    for ((line, start), end) in listed.iter().zip(starts).zip(ends) {
-        let fields = line.matches('|').count() + 1;
-        assert!(
-            line.starts_with(start) && line.ends_with(end) && fields == 7,
-            "{listed:?}"
-        );
-    }
-    // A command runs from where its output begins (the last mark is `output`) to its end,
-    // which has its code. A session whose holder is gone runs no command, whatever its marks
-    // say (the last mark of the one that was killed is still its command's `output`).
-    fs::write(pane.join("in"), waits).unwrap();
-    until("the command runs", || {
-        list()[0].starts_with("live|attached|running|busy|")
-    });
-    fs::write(&gate, "").unwrap();
-    until("the command has ended", || {
-        list()[0].starts_with("live|attached|running|idle|exit=5|")
-    });
-    // The client leaves: the session is not attached.
-    signal(&live.koh.id().to_string(), "-TERM");
-    assert_eq!(live.ends(), Some(0));
-    until("the session has no client", || {
-        list()[0].starts_with("live|detached|")
-    });
-}
-
-#[test]
-fn output_last_is_the_last_commands_output_across_history() {
-    let host = Host::start("last", &[]);
-    let pane = host.session("1", &marking_shell(&host), "$");
-    let last = || host.asked("output", &["--session", "1", "--last"]);
-    // A pane of ten rows, forty wide; and so much output that `history` has become `history.1`.
-    // That command's output began in `history.1`: all of it is there, in pieces.
-    fs::write(pane.join("ctl"), "resize 40 10\n").unwrap();
-    until("the pane takes the size", || {
-        fs::read_to_string(pane.join("size")).unwrap() == "40 10\n"
-    });
-    fs::write(pane.join("in"), "seq 1 800000\n").unwrap();
-    let marks = || fs::read_to_string(pane.join("marks")).unwrap_or_default();
-    // (The screen is read before the marks: a round of the holder writes them in that order.)
-    until("the command has ended, its output in history.1 too", || {
-        screen(&pane).contains("\n800000\n") && marks().ends_with(" command\n")
-    });
-    assert!(pane.join("history.1").is_file());
-    let numbers: String = (1..=800_000).map(|n| format!("{n}\n")).collect();
-    let (code, flood, said) = last();
-    assert!(code == Some(0) && flood == numbers, "{said}");
-    // A command that prints 26 lines, one of them wider than the pane: what it printed, each
-    // line whole, from where its output began to where it ended, history and screen: not the
-    // command, not the prompt after it.
-    let lines: Vec<String> = (1..=26)
-        .map(|n| match n {
-            24 => "wide-".repeat(20),
-            n => format!("line-{n}"),
-        })
-        .collect();
-    let printf = format!("printf '%s\\n' {}\n", lines.join(" "));
-    fs::write(pane.join("in"), printf).unwrap();
-    let printed = lines.join("\n") + "\n";
-    until("output --last is what it printed", || {
-        last() == (Some(0), printed.clone(), String::new())
-    });
-    // Without `--last` it is the screen that is shown.
-    let (code, shown, said) = host.asked("output", &["--session", "1"]);
-    assert_eq!((code, shown), (Some(0), screen(&pane)), "{said}");
-    // A name that is no session's is not found; nor is a name that is none a path: the folder
-    // above the sessions is no session, also where it looks like a pane.
-    assert_eq!(host.asked("output", &["--session", "none"]).0, Some(127));
-    let above = host.sessions.parent().unwrap();
-    fs::create_dir_all(above.join("shown")).unwrap();
-    fs::write(above.join("status"), "holder 1\n").unwrap();
-    fs::write(above.join("run"), format!("{:032x}\n", 1)).unwrap();
-    fs::write(above.join("shown/screen"), "not a session's\n").unwrap();
-    let (code, shown, said) = host.asked("output", &["--session", ".."]);
-    assert_eq!((code, shown.as_str()), (Some(127), ""), "{said}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wait_session_returns_the_commands_code_or_124_or_the_sessions_end() {
-    let host = Host::start("wait", &[]);
-    let pane = host.session("s", &marking_shell(&host), "$");
-    // No command ends: when the time given is over it is 124, with the screen as it is.
-    let began = Instant::now();
-    let (code, shown, _) = host.asked("wait", &["--session", "s", "--timeout", "1"]);
-    assert_eq!((code, shown), (Some(124), screen(&pane)));
-    assert!(began.elapsed() >= Duration::from_secs(1));
-    // A wait returns when one more command has ended than when it was asked, with that
-    // command's code and what it printed. (When the server takes the request the test cannot
-    // see: it types the same command again until the wait has returned.)
-    let mut wait = host.waits(&["--timeout", "30"]);
-    until("koh wait returns", || {
-        fs::write(pane.join("in"), "sh -c 'echo waited; exit 42'\n").unwrap();
-        std::thread::sleep(Duration::from_millis(250));
-        wait.ended()
-    });
-    let (code, printed, said) = wait.said();
-    assert_eq!((code, printed.as_str()), (Some(42), "waited\n"), "{said}");
-    // A wait the server has taken: the program ends, and the wait ends with its status and its
-    // last screen. Asked of a session that has ended, it says the same at once. (A session of
-    // its own: no retry of the one before is left to end it.)
-    let ends = host.session(
-        "e",
-        &sh("echo ready; read line; echo bye-$line; exit 3"),
-        "ready",
-    );
-    let client = host.client().await;
-    let wait = waits(&client, "e").await;
-    fs::write(ends.join("in"), "now\n").unwrap();
-    let (code, shown) = waited(wait).await;
-    assert!(code == 3 && shown.contains("bye-now"), "{code} {shown:?}");
-    let (code, again, said) = host.asked("wait", &["--session", "e"]);
-    assert_eq!((code, again), (Some(3), shown), "{said}");
-    // One that ends with its last command: the wait is that command's, not the session's.
-    let l = host.session("l", &marks_by_steps(&["m 'D;7'; exit 0"]), "$");
-    let wait = waits(&client, "l").await;
-    fs::write(l.join("in"), "\n").unwrap();
-    assert_eq!(waited(wait).await.0, 7);
-    // Of one whose holder was killed nothing says how it ended: that is 1, not 0. And a name
-    // that is no session's is not found.
-    let dead = host.session("dead", &sh("echo ready; sleep 30"), "ready");
-    // (Of a session no command of which has ended, `output --last` is its screen.)
-    let last = host.asked("output", &["--session", "dead", "--last"]);
-    assert_eq!((last.0, last.1), (Some(0), screen(&dead)));
-    signal(&holder_of(&dead), "-KILL");
-    until("the holder is gone", || {
-        fs::File::open(&dead).unwrap().try_lock_shared().is_ok()
-    });
-    assert_eq!(host.asked("wait", &["--session", "dead"]).0, Some(1));
-    assert_eq!(host.asked("wait", &["--session", "none"]).0, Some(127));
-    client.close().await;
-}
-
-#[test]
-fn the_recipes_of_help_agents_read_what_the_commands_read() {
-    // The script is plain sh: it is run as it is, and with dash and mawk, and with busybox's
-    // ash, awk and sleep, first on its PATH as `sh`, `awk` and `sleep`, where they are here.
-    recipes("");
-    recipes("sh=dash awk=mawk");
-    recipes("sh=busybox awk=busybox sleep=busybox");
-}
-
-fn recipes(tools: &str) {
-    let host = Host::start("recipes", &[]);
-    // (Its first `date` of a wait is after it has asked what has ended: a `date` of the test's
-    // says so, first on the script's PATH.)
-    let (bin, path) = (host.tmp.0.join("bin"), std::env::var("PATH").unwrap());
-    let (date, asked) = (bin.join("date"), host.tmp.0.join("asked"));
-    fs::create_dir(&bin).unwrap();
-    for (name, tool) in tools.split(' ').filter_map(|named| named.split_once('=')) {
-        let mut paths = std::env::split_paths(&path).map(|dir| dir.join(tool));
-        let Some(at) = paths.find(|at| at.is_file()) else {
-            return eprintln!("the recipes with {tools:?}: skipped, there is no {tool}");
-        };
-        std::os::unix::fs::symlink(at, bin.join(name)).unwrap();
-    }
-    eprintln!("the recipes with {tools:?}: run");
-    let wraps = format!(
-        "#!/bin/sh\n: > '{}'\nPATH='{path}' exec date \"$@\"\n",
-        asked.display()
-    );
-    fs::write(&date, wraps).unwrap();
-    fs::set_permissions(&date, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let pane = host.session("s", &marking_shell(&host), "$");
-    // The script is the end of what `koh help-agents` prints, from its first line on; the help
-    // itself has none of it.
-    let (_, help, _) = koh(&host.tmp.0, &["help-agents"]);
-    let script = host.tmp.0.join("sessions.sh");
-    fs::write(&script, &help[help.find("#!/bin/sh").unwrap()..]).unwrap();
-    assert!(!koh(&host.tmp.0, &["--help"]).1.contains("#!/bin/sh"));
-    let dir = host.sessions.to_str().unwrap();
-    let recipe = |args: &[&str]| {
-        let mut sh = Command::new("sh");
-        sh.arg(&script).args(args);
-        sh.env("PATH", format!("{}:{path}", bin.display()));
-        sh.stdout(Stdio::piped()).stderr(Stdio::piped());
-        sh
-    };
-    let asks = |pane: &Path| {
-        let _ = fs::remove_file(&asked);
-        let wait = recipe(&["wait", pane.to_str().unwrap(), "30"]).spawn();
-        until("the recipe's wait has asked", || asked.exists());
-        Waits(wait.unwrap())
-    };
-    let run = |args: &[&str]| {
-        let said = recipe(args).output().unwrap();
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        (said.status.code(), text(&said.stdout), text(&said.stderr))
-    };
-    // Run on the server, where the folders are, it lists, shows and waits as the commands do.
-    let pane_dir = pane.to_str().unwrap();
-    fs::write(pane.join("in"), "sh -c 'echo from-the-recipe; exit 9'\n").unwrap();
-    until("the command has ended", || {
-        host.asked("sessions", &[]).1.contains("\texit=9\t")
-    });
-    let listed = run(&["list", dir]);
-    assert_eq!(
-        (listed.0, listed.1.as_str()),
-        (Some(0), "s\talive\trunning\t80x24\tidle\t9\t\n")
-    );
-    let (code, last, _) = run(&["last", pane_dir]);
-    assert_eq!((code, last.as_str()), (Some(0), "from-the-recipe\n"));
-    assert_eq!(last, host.asked("output", &["--session", "s", "--last"]).1);
-    let (code, shown, said) = run(&["wait", pane_dir, "1"]);
-    assert_eq!(
-        (code, shown, said),
-        (Some(124), screen(&pane), String::new())
-    );
-    assert_eq!(run(&["screen", pane_dir]).1, screen(&pane));
-    // The session ends: the recipe's wait ends with the program's status.
-    fs::write(pane.join("in"), "exit 3\n").unwrap();
-    assert_eq!(run(&["wait", pane_dir, "20"]).0, Some(3));
-    assert_eq!(
-        run(&["list", dir]).1,
-        "s\tended\texited 3\t80x24\tidle\t9\t\n"
-    );
-    // Its wait has the command's rule: marks that only moved end nothing (a line inserted
-    // above the prompt), and of two commands that ended the code and output are the first's.
-    let no_lf = r"printf '\r\n'; m C; printf no-lf; m 'D;6'; printf '\r\n'; prompt";
-    let blank = r"printf '\033[H\033[2J'; m C; printf '\r\n'; m 'D;0'";
-    let steps = [
-        "m 'D;4'",
-        "ran one 7",
-        MOVES[0],
-        "ran two 9; ran three 5",
-        no_lf,
-        blank,
-    ];
-    let moving = host.session("m", &marks_by_steps(&steps), "$");
-    let last_is = |want: &str| {
-        let (code, last, said) = run(&["last", moving.to_str().unwrap()]);
-        assert_eq!((code, last.as_str()), (Some(0), want), "{said}");
-        assert_eq!(last, host.asked("output", &["--session", "m", "--last"]).1);
-    };
-    // An end with no output marked before it, and none before that, is of the screen.
-    stepped(&moving, 1);
-    last_is(&screen(&moving));
-    stepped(&moving, 2);
-    let mut wait = asks(&moving);
-    stepped(&moving, 3);
-    // (Time for it to look at the moved marks: the wait is the test.)
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(!wait.ended(), "{:?}", wait.said());
-    stepped(&moving, 4);
-    until("the recipe's wait ends", || wait.ended());
-    let (code, printed, said) = wait.said();
-    assert_eq!(
-        (code, printed.as_str(), said.as_str()),
-        (Some(9), "two\n", "")
-    );
-    // A command's output with no line break at its end is its last line all the same, and one
-    // empty line on an otherwise blank screen is that line.
-    stepped(&moving, 5);
-    last_is("no-lf\n");
-    stepped(&moving, 6);
-    last_is("\n");
-    // And its list has a pane that has only begun: a `status`, and nothing else yet.
-    fs::create_dir(host.sessions.join("bare")).unwrap();
-    fs::write(host.sessions.join("bare/status"), "holder 1\n").unwrap();
-    let (code, list, said) = run(&["list", dir]);
-    assert!(
-        code == Some(0) && list.starts_with("bare\tended\t\t0x0\tidle\t-\t\n"),
-        "{list:?} {said}"
-    );
-    // A session that ends with its last command: the wait is that command's, not the session's.
-    let ends = host.session("e", &marks_by_steps(&["m 'D;7'; exit 0"]), "$");
-    let mut wait = asks(&ends);
-    fs::write(ends.join("in"), "\n").unwrap();
-    assert_eq!(wait.said().0, Some(7), "{tools:?}");
-}
-
-/// A program for a session that marks as a shell does (OSC 133), by itself: a prompt, and then,
-/// each time a line is entered, the next of `steps` (sh, with `prompt` and `ran TEXT CODE` for a
-/// command that printed and ended); after each the pane's title says how many are done.
-fn marks_by_steps(steps: &[&str]) -> Vec<String> {
-    let script = r#"stty -echo
-m() { printf '\033]133;%s\007' "$1"; }
-prompt() { m A; printf '$ '; m B; }
-ran() { printf '\r\n'; m C; printf '%s\r\n' "$1"; m "D;$2"; prompt; }
-n=0; prompt; printf '\033]2;done-0\007'
-for step in "$@"; do read line; eval "$step"; n=$((n + 1)); printf '\033]2;done-%s\007' "$n"; done
-read line"#;
-    let mut program = sh(script);
-    program.push("sh".into());
-    program.extend(steps.iter().map(|step| step.to_string()));
-    program
-}
-
-/// The four ways a screen moves its marks without a command's end: a line inserted above the
-/// prompt, a scroll down, a clear with the prompt drawn anew, the prompt drawn again in its place.
-const MOVES: [&str; 4] = [
-    r"printf '\0337\033[1;1H\033[L\0338\033[B'",
-    r"printf '\033[T\033[B'",
-    r"printf '\033[H\033[2J'; prompt",
-    r"printf '\r'; prompt",
-];
-
-/// A wait asked of the server by the client in this process: the stream, once the server has
-/// taken the request. (Its time is a watchdog's: a wait that says nothing is the test's.)
-async fn waits(client: &Client, session: &str) -> RecvStream {
-    let asked = Request::WaitSession {
-        session: session.into(),
-        timeout_secs: Some(60),
-    };
-    client.request(&asked).await.unwrap().1
-}
-
-/// What a wait was answered: its exit code and its text.
-async fn waited(wait: RecvStream) -> (i32, String) {
-    let (exit, text, _) = told(wait).await;
-    (exit, text)
-}
-
-/// The same, and the word it was answered with.
-async fn told(mut wait: RecvStream) -> (i32, String, String) {
-    let ended: koh::proto::WaitResult = recv_msg(&mut wait, MAX_CTRL).await.unwrap();
-    let text = koh::proto::recv_pieces(&mut wait).await.unwrap();
-    (ended.exit, String::from_utf8(text).unwrap(), ended.detail)
-}
-
-/// Whether a wait has said nothing for four looks of the server's.
-async fn silent(wait: &mut RecvStream) -> bool {
-    let look = Duration::from_millis(400);
-    tokio::time::timeout(look, wait.read(&mut [0; 1]))
-        .await
-        .is_err()
-}
-
-/// A session `name` of `marks_by_steps`, and how many of its steps are done.
-struct Stepped(PathBuf, u32);
-
-impl Stepped {
-    fn start(host: &Host, name: &str, steps: &[&str]) -> Self {
-        Self(host.session(name, &marks_by_steps(steps), "$"), 0)
-    }
-
-    /// Has the next step done, and gives the pane's `marks` after it.
-    fn step(&mut self) -> String {
-        self.1 += 1;
-        stepped(&self.0, self.1)
-    }
-}
-
-/// Holds the server still (stopped, and seen to be) while `then` runs: what it does falls
-/// between two of the server's looks.
-fn still<T>(host: &Host, then: impl FnOnce() -> T) -> T {
-    let server = host.served.as_ref().unwrap().server.id().to_string();
-    signal(&server, "-STOP");
-    until("the server is stopped", || {
-        ps(&server, "stat=").starts_with('T')
-    });
-    let done = then();
-    signal(&server, "-CONT");
-    done
-}
-
-/// Has a session of `marks_by_steps` do its next step, the `done`th, and gives the pane's
-/// `marks` once its title says so: the two as one round of the holder's left them, read
-/// between two looks at the same even `generation`. (A round writes `title` before `marks`:
-/// read one after the other and no more, the marks may be those of the round before, which
-/// under load is one from the middle of the step.)
-fn stepped(pane: &Path, done: u32) -> String {
-    fs::write(pane.join("in"), "\n").unwrap();
-    let title = format!("done-{done}\n");
-    let read = |name: &str| fs::read_to_string(pane.join(name)).unwrap_or_default();
-    let mut marks = String::new();
-    until(&title, || {
-        let number = read("generation");
-        let even = number.trim().parse::<u64>().is_ok_and(|n| n % 2 == 0);
-        let said = read("title");
-        marks = read("marks");
-        even && said == title && read("generation") == number
-    });
-    marks
-}
-
-/// So many times `body`, as one step of a session's program.
-fn times(n: u32, body: &str) -> String {
-    format!("i=0; while [ $i -lt {n} ]; do {body}; i=$((i + 1)); done")
-}
-
-/// A case of the test below: steps; how many are done before a wait is asked, and whether
-/// `marks` is full by then; how many next end nothing; whether the rest come between two of
-/// the server's looks; the code the wait is answered, and what was printed.
-type Case<'a> = (&'a [&'a str], u32, bool, u32, bool, (i32, Option<&'a str>));
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_wait_gives_the_first_end_since_it_was_asked_and_marks_that_only_moved_end_nothing() {
-    let host = Host::start("moved", &[]);
-    let client = host.client().await;
-    // Each a session: steps; how many are done before the wait is asked, and whether `marks`
-    // is full by then (a thousand: it drops one for each it takes); how many come next that end
-    // nothing, each looked at by the server; whether the rest come between two of its looks;
-    // and what the wait is answered: a code, and what that command printed (where it is kept).
-    let fill = times(260, "ran fill 0");
-    let cleared = r"printf '\r\n'; m C; printf '\033[H\033[2Jfour\r\n'; m 'D;4'; prompt";
-    let clears = times(
-        255,
-        r"printf '\r\n'; m C; printf '\033[H\033[2Jhi %s\r\n' $i; m 'D;0'; prompt",
-    );
-    let more = times(16, "ran more $((i + 10))");
-    let all_on_screen = times(
-        255,
-        r"printf '\r\n'; m C; printf '\033[H\033[2J'; m 'D;0'; prompt",
-    );
-    let quiet = r"printf '\r\n'; m C; m 'D;0'; prompt";
-    let at_prompts = times(
-        260,
-        r"printf '\033[H\033[2J'; prompt; printf '\r\n'; m C; printf 'x\r\n'; m 'D;7'",
-    ) + "; prompt";
-    let alike = format!(
-        "{quiet}; {quiet}; {quiet}; printf '\\r\\n'; m C; printf '\\033[H\\033[2J'; m 'D;0'; prompt; {}",
-        times(247, "ran fill 1")
-    );
-    let [a, b, c, d] = MOVES;
-    let begun = r"printf '\r\n'; m C; printf '\033[1T'";
-    let entered = r"printf '\r\n'; m 'D;1'; prompt; ran second 22";
-    let short = r"ran hello 77; printf '^C\r\n'; prompt; printf '\033[H\033[2J'; prompt";
-    #[rustfmt::skip]
-    let cases: [Case; 9] = [
-        // The four ways a screen moves its marks, few marks and all on the screen; then full.
-        (&["ran one 7", a, b, c, d, "ran two 9"], 1, false, 4, false, (9, Some("two\n"))),
-        (&[&fill, a, b, c, d, cleared], 1, true, 4, false, (4, Some("four\n"))),
-        // Two commands end before the wait looks again: one typed while the other ran.
-        (&["ran one 7", "ran two 0; ran three 5"], 1, false, 0, true, (0, Some("two\n"))),
-        // A shell that clears at every command: every mark of a full file but the last few is
-        // at one place. A command's end there, and one asked for afresh after more.
-        (&[&clears, "ran four 4", &more], 1, true, 0, false, (4, Some("four\n"))),
-        (&[&clears, "ran four 4", &more, "ran fresh 3"], 3, true, 0, false, (3, Some("fresh\n"))),
-        // A full file whose first mark is on the screen: a command scrolls it down, and ends
-        // with 5 only later.
-        (&[&all_on_screen, quiet, begun, "m 'D;5'; prompt"], 2, true, 1, false, (5, None)),
-        // A full file on three rows, a shell that clears at each prompt: a line inserted.
-        (&[&at_prompts, a, "ran after 3"], 1, true, 1, false, (3, Some("after\n"))),
-        // A full file whose oldest marks are alike; an empty line entered, whose `end` has the
-        // code of the command before, then one that ends with 22: the first is the first.
-        (&[&alike, entered], 1, true, 0, false, (1, Some("fill\n"))),
-        // A command ends with 77, a prompt with no `end` (Ctrl-C), a clear and the prompt anew,
-        // which takes two marks back. (What it printed went with the clear, unless the wait
-        // looked before that.)
-        (&[&fill, short], 1, true, 0, false, (77, None)),
-    ];
-    for (n, (steps, asked, full, nothing, between, (code, printed))) in
-        cases.into_iter().enumerate()
-    {
-        let mut session = Stepped::start(&host, &format!("s{n}"), steps);
-        let mut marks = String::new();
-        while session.1 < asked {
-            marks = session.step();
-        }
-        assert!(
-            !full || marks.lines().count() == 1000,
-            "case {n}: {marks:?}"
-        );
-        let mut wait = waits(&client, &format!("s{n}")).await;
-        for _ in 0..nothing {
-            let marks = session.step();
-            assert!(
-                silent(&mut wait).await,
-                "case {n}: the wait ended at {marks:?}"
-            );
-        }
-        let rest = |session: &mut Stepped| {
-            while session.1 < steps.len() as u32 {
-                session.step();
-            }
-        };
-        match between {
-            true => still(&host, || rest(&mut session)),
-            false => rest(&mut session),
-        }
-        let (got, text) = waited(wait).await;
-        assert_eq!(
-            (got, printed.is_none_or(|printed| printed == text)),
-            (code, true),
-            "case {n}: {text:?}"
-        );
-    }
-    client.close().await;
-}
-
-#[tokio::test]
-async fn a_list_of_sessions_longer_than_one_message_is_whole() {
-    let door = Door::open("many", ServeOptions::default()).await;
-    let client = door.client().await;
-    // As many ended panes as `--max-sessions` may keep, each with a title as long as fux
-    // writes one: more than a message holds.
-    let sessions = door.tmp.0.join("state/fux/koh-sessions");
-    for n in 1..=4500 {
-        let pane = sessions.join(n.to_string());
-        fs::create_dir(&pane).unwrap();
-        fs::write(pane.join("status"), "holder 1\npid 1\n").unwrap();
-        fs::write(pane.join("run"), format!("{n:032x}\n")).unwrap();
-        fs::write(pane.join("title"), "t".repeat(256) + "\n").unwrap();
-    }
-    let listed = client.sessions().await.unwrap();
-    assert!(listed.iter().all(|s| s.title == "t".repeat(256)));
-    let mut names: Vec<u32> = listed.iter().map(|s| s.name.parse().unwrap()).collect();
-    names.sort();
-    assert!(names.into_iter().eq(1..=4500));
-    client.close().await;
-    door.shut().await;
-}
-
-// The sequences of the second round of reviews, each against fux's holder: what a full `marks`
-// could not say, and its count of the marks it dropped does.
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn more_marks_than_a_pane_keeps_between_two_looks_are_said_and_not_guessed() {
-    let host = Host::start("burst", &[]);
-    // One command has ended; then the marks of 300, in one write: more than the file keeps.
-    let one = r#"s="$s\r\n\033]133;C\007burst-$i\r\n\033]133;D;$((i % 100))\007\033]133;A\007\$ \033]133;B\007""#;
-    let burst = format!(r#"s=; {}; printf "$s""#, times(300, one));
-    let mut session = Stepped::start(&host, "s", &["ran one 7", &burst]);
-    session.step();
-    let client = host.client().await;
-    let wait = waits(&client, "s").await;
-    // So that all of the burst is between two looks (the holder writes it in as many rounds
-    // as it reads it in), the server stands still from the look the wait was asked with until
-    // the pane has the whole burst.
-    let marks = still(&host, || session.step());
-    assert_eq!(marks.lines().count(), 1000);
-    let (code, text, said) = told(wait).await;
-    // The first that ended is not there any more. The wait gives the oldest that is, and says
-    // that it is not known to be the first.
-    let oldest = 300 - marks.lines().filter(|mark| mark.contains(" end")).count();
-    assert!(said.contains("marks came and went unread"), "{said}");
-    assert_eq!(
-        (code, text),
-        ((oldest % 100) as i32, format!("burst-{oldest}\n")),
-        "{said}"
-    );
-    client.close().await;
-}
-
 #[tokio::test]
 async fn each_client_dials_from_its_own_key_and_proves_the_client_key() {
     let door = Door::open("ephemeral-dial", ServeOptions::default()).await;
@@ -2469,8 +1391,8 @@ async fn each_client_dials_from_its_own_key_and_proves_the_client_key() {
     // Two clients of one key are served at once, and the server never meets the key as a
     // transport's: each dials from a key of its own, and proves the client's in a request.
     let (a, b) = (door.client().await, door.client().await);
-    let (r1, r2) = tokio::join!(a.jobs(None), b.jobs(None));
-    assert!(r1.unwrap().is_empty() && r2.unwrap().is_empty());
+    let (r1, r2) = tokio::join!(ask(&a), ask(&b));
+    assert!(r1.is_ok() && r2.is_ok());
     assert!(door.srv.endpoint.remote_info(key).await.is_none());
     let cfg = koh::net::transport_config(false);
     let dial = || koh::net::connect_server(door.srv.endpoint_id, route.clone(), cfg.clone());
@@ -2579,9 +1501,10 @@ async fn server_refuses_scoped_and_unknown_field_clients_lines() {
         srv.endpoint_id.to_string(),
         srv.direct_addr.unwrap().to_string(),
     );
-    let asks = [&id, "--direct", &addr, "--session", "s"];
+    let marker = marker.to_str().unwrap();
+    let asks = [&id, "--direct", &addr, "--", "touch", marker];
     assert_eq!(InTerminal::connect(&bot_cfg, &crun, &asks).ends(), Some(4));
-    assert_eq!(names_in(&tmp.0.join("state/fux/koh-sessions")), [""; 0]);
+    assert!(!Path::new(marker).exists(), "refused key ran a program");
     // The file is read at every request, on a connection that lives: the line taken away
     // revokes the key. A file that is no UTF-8 is no list of anyone, its good line before the
     // bad byte too. (A file that cannot be read is said as a failure, 1, where that reply comes
@@ -2596,7 +1519,7 @@ async fn server_refuses_scoped_and_unknown_field_clients_lines() {
         let client = dial(valid.clone()).await.unwrap();
         assert_eq!(client.exec(vec!["true".into()], None).await.unwrap(), 0);
         fs::write(&file, &list).unwrap();
-        let refused = client.jobs(None).await.unwrap_err().code;
+        let refused = ask(&client).await.unwrap_err().code;
         let said = String::from_utf8_lossy(&list);
         assert!(
             [Exit::REFUSED, or].contains(&refused),
@@ -2639,13 +1562,7 @@ fn box_sh(host: &Host, script: &str) {
         .env("KOH_CONFIG_DIR", host.tmp.0.join("cli_cfg"))
         .env("XDG_RUNTIME_DIR", host.tmp.0.join("crun"))
         .env("XDG_CONFIG_HOME", host.tmp.0.join("xdg_cfg"))
-        .env("HOME", host.tmp.0.join("home"))
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1");
-    for who in ["AUTHOR", "COMMITTER"] {
-        sh.env(format!("GIT_{who}_NAME"), "test")
-            .env(format!("GIT_{who}_EMAIL"), "test@example.com");
-    }
+        .env("HOME", host.tmp.0.join("home"));
     let out = run_bounded(&mut sh, 120, "box_sh");
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     assert!(
@@ -2664,7 +1581,7 @@ fn exec_exits_when_remote_command_ends_even_with_open_stdin() {
     // Its standard input a pipe that stays open: the command's end is koh's, with all it
     // printed (more than a pipe holds, too).
     let awk = "BEGIN { for (i = 0; i < 4096; i++) printf \"0123456789abcdef0123456789abcdef\\n\" }";
-    let ways: [(&[&str], i32, Vec<u8>); 3] = [
+    let ways: [(&[&str], i32, Vec<u8>); 2] = [
         (
             &[
                 "exec",
@@ -2681,17 +1598,6 @@ fn exec_exits_when_remote_command_ends_even_with_open_stdin() {
             &["exec", &host.id, "--direct", &addr, "--", "awk", awk],
             0,
             b"0123456789abcdef0123456789abcdef\n".repeat(4096),
-        ),
-        (
-            &[
-                "rsh",
-                "--direct",
-                &addr,
-                &host.id,
-                "printf 'rsh-hi\\n'; exit 11",
-            ],
-            11,
-            b"rsh-hi\n".to_vec(),
         ),
     ];
     for (args, code, printed) in ways {
@@ -2741,7 +1647,7 @@ fn exec_exits_when_remote_command_ends_even_with_open_stdin() {
 }
 
 #[test]
-fn exec_and_rsh_handle_nonblocking_socketpair() {
+fn exec_handles_nonblocking_socketpair() {
     use std::net::Shutdown;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -2782,7 +1688,7 @@ fn exec_and_rsh_handle_nonblocking_socketpair() {
         let cmd = format!(
             "awk 'BEGIN {{ for (i = 0; i < 15000; i++) printf \"%099d\\n\", i }}'{redir}; exit {code}"
         );
-        let mut koh = host.koh(&["rsh", "--direct", &addr, &host.id, &cmd]);
+        let mut koh = host.koh(&["exec", &host.id, "--direct", &addr, "--sh", &cmd]);
         match to_stderr {
             true => koh.stderr(OwnedFd::from(sock)),
             false => koh
@@ -2805,88 +1711,6 @@ fn exec_and_rsh_handle_nonblocking_socketpair() {
             Some(code)
         );
         assert!(reader.join().unwrap() == expected, "{to_stderr}");
-    }
-}
-
-#[test]
-fn rsh_options_rsync_and_git() {
-    let host = Host::start("rsh-e2e", &[]);
-    // Options before the host are koh's, and those it has none of are refused; after the host
-    // and after `--` they are the command's.
-    box_sh(
-        &host,
-        &format!(
-            "set +e; koh rsh box 'printf out; printf err >&2; exit 9' >o 2>e; rc=$?; set -e
-             [ \"$rc\" = 9 ]
-             [ \"$(cat o)\" = out ]
-             [ \"$(cat e)\" = err ]
-             printf 'in\\n' | koh rsh box cat >o
-             [ \"$(cat o)\" = in ]
-             koh rsh -- box printf %s --json >o
-             [ \"$(cat o)\" = --json ]
-             koh rsh --direct {addr} {id} printf ok >o
-             [ \"$(cat o)\" = ok ]
-             koh servers add -box {id} --direct {addr}
-             koh rsh -- -box printf ok >o
-             [ \"$(cat o)\" = ok ]
-             for f in -G -o -l -p --json; do
-               set +e; koh rsh \"$f\" box --json >o 2>e; rc=$?; set -e
-               [ \"$rc\" = 2 ]
-               [ ! -s o ]
-               grep -Fq -- \"$f\" e
-             done
-             set +e; koh rsh nosuchhostxyz printf %s --json >o 2>e; rc=$?; set -e
-             [ \"$rc\" = 2 ]
-             [ ! -s o ]
-             set +e; koh rsh box >o 2>e; rc=$?; set -e
-             [ \"$rc\" = 2 ]
-             grep -Fq usage e",
-            addr = host.addr(),
-            id = host.id,
-        ),
-    );
-    // A command over a request's bound (1 MiB) is a usage error, for rsh and exec (unless the
-    // system takes no such command line at all).
-    let big_word = "x".repeat(130);
-    for head in [&["rsh", "box"][..], &["exec", "box", "--"][..]] {
-        let mut over = host.koh(head);
-        over.args(std::iter::repeat_n(&big_word, 9000));
-        match over.stderr(Stdio::piped()).output() {
-            Ok(out) => assert_eq!(out.status.code(), Some(2)),
-            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ArgumentListTooLong),
-        }
-    }
-    // rsync and git through `koh rsh`, where they are installed: a binary file there and back,
-    // and a push and a clone.
-    let big: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
-    fs::create_dir_all(host.tmp.0.join("src")).unwrap();
-    fs::write(host.tmp.0.join("src/big.bin"), &big).unwrap();
-    if Command::new("rsync").arg("--version").output().is_ok() {
-        box_sh(
-            &host,
-            "rsync -a -e 'koh rsh' src/ box:dst/\nrsync -a -e 'koh rsh' box:dst/ pulled/",
-        );
-        assert_eq!(fs::read(host.tmp.0.join("home/dst/big.bin")).unwrap(), big);
-        assert_eq!(fs::read(host.tmp.0.join("pulled/big.bin")).unwrap(), big);
-    }
-    if Command::new("git").arg("--version").output().is_ok() {
-        box_sh(
-            &host,
-            "koh rsh box git init -q --bare demo.git
-             mkdir work
-             cd work
-             git init -q
-             printf 'from-git\\n' > hello.txt
-             git add hello.txt
-             git commit -qm init
-             GIT_SSH_COMMAND='koh rsh' git push box:demo.git HEAD:refs/heads/main
-             cd ..
-             GIT_SSH_COMMAND='koh rsh' git clone -b main box:demo.git cloned",
-        );
-        assert_eq!(
-            fs::read(host.tmp.0.join("cloned/hello.txt")).unwrap(),
-            b"from-git\n"
-        );
     }
 }
 
@@ -3085,11 +1909,14 @@ impl Host {
         koh
     }
 
-    /// One of the client's commands about this host, started, its output piped.
-    fn spawned(&self, command: &str, args: &[&str]) -> Child {
+    /// One of the client's `koh` commands about this server, run to its end: how it ended,
+    /// what it printed and what it said.
+    fn asked(&self, command: &str, args: &[&str]) -> (Option<i32>, String, String) {
         let mut koh = self.koh(&[command, &self.id, "--direct", &self.addr()]);
         koh.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-        koh.spawn().unwrap()
+        let said = koh.output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (said.status.code(), text(&said.stdout), text(&said.stderr))
     }
 }
 
@@ -3343,13 +2170,13 @@ fn exec_stdin_closed_early_does_not_hang_sender() {
 }
 
 #[test]
-fn exec_serve_shutdown_with_hup_ignoring_exec_and_live_session() {
+fn exec_serve_shutdown_with_hup_ignoring_exec_and_live_connect() {
     let mut host = Host::start("exec-srv-shut", &[]);
     // A live `koh connect` beside a `koh exec` whose command ignores SIGHUP: SIGTERM to
     // `koh serve` ends it (within `stop_by`'s fifteen seconds), the exec with 255, and kills
     // the command.
-    let mut tty = host.attach(&[], &sh("echo SESSION_UP; exec sleep 60"));
-    tty.until("session is up", |tty| tty.drew(0, b"SESSION_UP"));
+    let mut tty = host.attach(&sh("echo CONNECTED; exec sleep 60"));
+    tty.until("the program is up", |tty| tty.drew(0, b"CONNECTED"));
     let pid_file = host.tmp.0.join("hup-exec.pid");
     let mut guard = KillPid::new(pid_file.clone());
     let script =
@@ -3367,293 +2194,6 @@ fn exec_serve_shutdown_with_hup_ignoring_exec_and_live_session() {
         Some(255)
     );
     guard.dead_within(20, "HUP-ignoring exec after serve SIGTERM");
-}
-
-fn job_cmd(host: &Host, sub: &str, args: &[&str], secs: u64) -> std::process::Output {
-    let addr = host.addr();
-    let mut full = vec![sub, &host.id, "--direct", &addr];
-    full.extend_from_slice(args);
-    run_bounded(&mut host.koh(&full), secs, sub)
-}
-
-#[test]
-fn job_survives_serve_kill_and_restart() {
-    let mut host = Host::start("job-restart", &[]);
-    let go = host.tmp.0.join("go");
-    let script = "echo before; while [ ! -f \"$1\" ]; do sleep 0.05; done; echo after; exit 7";
-    let run = [
-        "--name",
-        "persist",
-        "--",
-        "/bin/sh",
-        "-c",
-        script,
-        "_",
-        go.to_str().unwrap(),
-    ];
-    assert!(job_cmd(&host, "run", &run, 20).status.success());
-    // `koh serve` killed outright and started again on the same key and state: a fresh client
-    // follows the job's log to its end, and waits for it.
-    host.stop_by("-KILL");
-    host.serve();
-    let mut follow = host.spawned("logs", &["persist", "--all", "--follow"]);
-    let out = follow.stdout.take().unwrap();
-    let (first, out) = read_exact_bounded::<7, _>(out, &mut follow, 20, "logs -f before");
-    assert_eq!(&first, b"before\n");
-    fs::write(&go, b"go\n").unwrap();
-    let rest = drain(out);
-    assert_eq!(
-        wait_child(&mut follow, 20, "koh logs -f after restart").code(),
-        Some(7)
-    );
-    assert_eq!(rest.join().unwrap(), b"after\n");
-    let waited = job_cmd(&host, "wait", &["persist", "--tail", "10"], 20);
-    assert_eq!(
-        (waited.status.code(), waited.stdout),
-        (Some(7), b"before\nafter\n".to_vec())
-    );
-}
-
-#[test]
-fn job_multi_megabyte_log_streams_exact_content() {
-    let host = Host::start("job-multimb", &[]);
-    // Some 3.4 MiB (more than fifty chunks of 64 KiB) of numbered lines: a chunk dropped,
-    // twice or out of its order fails it.
-    let expected: String = (1..=500_000).map(|n| format!("{n}\n")).collect();
-    let run = ["--name", "seqlog", "--", "seq", "1", "500000"];
-    assert!(job_cmd(&host, "run", &run, 20).status.success());
-    assert!(
-        job_cmd(&host, "wait", &["seqlog", "--timeout", "20"], 25)
-            .status
-            .success()
-    );
-    let whole = job_cmd(&host, "logs", &["seqlog", "--all"], 25);
-    assert!(whole.status.success() && whole.stdout == expected.as_bytes());
-    // A reader that takes a byte and closes its pipe ends `koh logs` with 141.
-    let mut logs = host.spawned("logs", &["seqlog", "--all"]);
-    let out = logs.stdout.take().unwrap();
-    drop(read_exact_bounded::<1, _>(
-        out,
-        &mut logs,
-        20,
-        "the log's first byte",
-    ));
-    assert_eq!(
-        wait_child(&mut logs, 20, "koh logs, its pipe closed").code(),
-        Some(141)
-    );
-}
-
-#[test]
-fn jobs_lists_a_line_a_job_the_command_last() {
-    let host = Host::start("job-list", &[]);
-    let args = ["--name", "tabbed", "--sh", "exit 3"];
-    assert_eq!(job_cmd(&host, "run", &args, 20).stdout, b"tabbed\n");
-    let waited = job_cmd(&host, "wait", &["tabbed", "--timeout", "10"], 20);
-    assert_eq!(waited.status.code(), Some(3));
-    // Name, state, age and the command, the rest of the line: `--sh LINE` is `/bin/sh -c --
-    // LINE`, and a tab a folder's `status` has in it is shown as `?`.
-    let status = host
-        .sessions
-        .parent()
-        .unwrap()
-        .join("koh-jobs/tabbed/status");
-    let was = fs::read_to_string(&status).unwrap();
-    fs::write(&status, was.replace("exit 3\n", "exit 3 a\tb\n")).unwrap();
-    let listed = String::from_utf8(job_cmd(&host, "jobs", &[], 20).stdout).unwrap();
-    let fields: Vec<&str> = listed.trim_end().split('\t').collect();
-    let [name, state, age, command] = fields[..] else {
-        panic!("{listed:?}")
-    };
-    let line = (name, state, command);
-    assert_eq!(line, ("tabbed", "exited 3", "/bin/sh -c -- exit 3 a?b"));
-    let secs = age.strip_suffix('s').map(str::parse::<u64>);
-    assert!(secs.is_some_and(|secs| secs.is_ok()), "{age}");
-}
-
-#[test]
-fn job_kill_ctl_default_invalid_and_ended() {
-    let host = Host::start("job-kill-ctl", &[]);
-    let code = |sub, args: &[&str]| job_cmd(&host, sub, args, 20).status.code();
-    // `koh kill` is SIGTERM; signal 0 (no signal ctl takes) is a usage error; and a job that
-    // has ended is killed with 0, saying it is not running.
-    assert_eq!(
-        code("run", &["--name", "dflt", "--", "sleep", "60"]),
-        Some(0)
-    );
-    assert_eq!(code("kill", &["dflt"]), Some(0));
-    assert_eq!(code("wait", &["dflt", "--timeout", "10"]), Some(143));
-    assert_eq!(code("kill", &["dflt", "--signal", "0"]), Some(2));
-    let ended = job_cmd(&host, "kill", &["dflt"], 20);
-    assert!(
-        ended.status.success() && String::from_utf8_lossy(&ended.stderr).contains("not running")
-    );
-}
-
-#[test]
-fn job_leader_exit_hangs_up_group_child() {
-    let host = Host::start("job-child-hup", &[]);
-    let pid_file = host.tmp.0.join("straggler.pid");
-    let mut guard = KillPid::new(pid_file.clone());
-    // The leader ends; the `sleep` it left in its group is hung up.
-    let script = "sleep 60 & echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; echo done";
-    let run = [
-        "--name",
-        "spawner",
-        "--",
-        "/bin/sh",
-        "-c",
-        script,
-        "_",
-        pid_file.to_str().unwrap(),
-    ];
-    assert!(job_cmd(&host, "run", &run, 20).status.success());
-    let waited = job_cmd(&host, "wait", &["spawner", "--timeout", "10"], 20);
-    assert!(waited.status.success() && waited.stdout == b"done\n");
-    guard.dead_within(20, "straggler child left by job leader");
-}
-
-#[test]
-fn job_reader_never_mixes_replacement_run() {
-    let host = Host::start("job-replace-race", &[]);
-    let jobs = host.sessions.parent().unwrap().join("koh-jobs");
-    // Two runs; the second is put in the first's place while a follower reads the first.
-    for (name, msg) in [("rep", "OLD_RUN"), ("rep_new", "NEW_RUN")] {
-        let script = format!("printf '{msg}\\n'; sleep 30");
-        let run = ["--name", name, "--", "/bin/sh", "-c", &script];
-        assert!(job_cmd(&host, "run", &run, 20).status.success());
-        let out = jobs.join(name).join("out");
-        until("marker written", || {
-            fs::read(&out)
-                .unwrap_or_default()
-                .starts_with(msg.as_bytes())
-        });
-    }
-    let mut follower = host.spawned("logs", &["rep", "-f"]);
-    let out = follower.stdout.take().unwrap();
-    let (seen, out) = read_exact_bounded::<8, _>(out, &mut follower, 20, "OLD_RUN");
-    assert_eq!(&seen, b"OLD_RUN\n");
-    // The old run, which runs on, is moved away whole (a folder removed file by file is, for a
-    // moment, a run with no state), and the new put in its place.
-    let pane = jobs.join("rep");
-    fs::rename(&pane, jobs.join("rep_old")).unwrap();
-    fs::rename(jobs.join("rep_new"), &pane).unwrap();
-    // The follower has none of the new run: it says the job was started anew.
-    let (rest, said) = (drain(out), drain(follower.stderr.take().unwrap()));
-    let st = wait_child(&mut follower, 20, "follower after replace");
-    let (rest, said) = (
-        rest.join().unwrap(),
-        String::from_utf8(said.join().unwrap()).unwrap(),
-    );
-    assert!(
-        st.code() == Some(1)
-            && said.contains("started anew")
-            && !String::from_utf8_lossy(&rest).contains("NEW_RUN"),
-        "{st:?} {said}"
-    );
-}
-
-#[test]
-fn job_logs_broken_pipe_and_non_utf8_wait_tail() {
-    let host = Host::start("job-io-edge", &[]);
-    // `logs -f` to a reader that takes a byte and closes its pipe ends with 141.
-    // (It writes until it is killed: there is more to write once the pipe is closed.)
-    let script = "while :; do echo LINE; sleep 0.02; done";
-    let run = ["--name", "chatter", "--", "/bin/sh", "-c", script];
-    assert!(job_cmd(&host, "run", &run, 20).status.success());
-    let mut follow = host.spawned("logs", &["chatter", "-f"]);
-    let out = follow.stdout.take().unwrap();
-    let (byte, out) = read_exact_bounded::<1, _>(out, &mut follow, 20, "first byte");
-    assert_eq!(&byte, b"L");
-    drop(out);
-    assert_eq!(
-        wait_child(&mut follow, 20, "logs -f, its pipe closed").code(),
-        Some(141)
-    );
-    let _ = job_cmd(&host, "kill", &["chatter", "--signal", "9"], 20);
-    // Output that is no UTF-8 (3 MiB of 0xff, some 9 MiB, over a frame, if each were made a
-    // replacement character): `wait --tail 1` has the job's code all the same.
-    let script = "dd if=/dev/zero bs=1048576 count=3 2>/dev/null | tr '\\000' '\\377'; exit 7";
-    let run = ["--name", "binff", "--", "/bin/sh", "-c", script];
-    assert!(job_cmd(&host, "run", &run, 20).status.success());
-    let waited = job_cmd(
-        &host,
-        "wait",
-        &["binff", "--tail", "1", "--timeout", "20"],
-        25,
-    );
-    assert_eq!(waited.status.code(), Some(7));
-}
-
-#[test]
-fn job_run_name_lifecycle_and_start_errors() {
-    let host = Host::start("job-lifecycle", &[]);
-    let run = |args: &[&str]| job_cmd(&host, "run", args, 20);
-    let code = |args: &[&str]| run(args).status.code();
-    // A name that is no session's name (fux's own among them) is a usage error.
-    for bad in [
-        "-",
-        "colours",
-        "keyboard",
-        "layout",
-        ".hidden",
-        "a/b",
-        &"x".repeat(65),
-    ] {
-        assert_eq!(code(&["--name", bad, "--", "true"]), Some(2), "{bad}");
-    }
-    // A name that runs is refused; once it has ended, it is started anew.
-    assert_eq!(code(&["--name", "dup", "--", "sleep", "30"]), Some(0));
-    let refused = run(&["--name", "dup", "--", "true"]);
-    assert_eq!(refused.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("already running"));
-    let killed = job_cmd(&host, "kill", &["dup", "--signal", "9"], 20);
-    assert!(killed.status.success());
-    // Killed by the signal it was told: `killed 9`, and its wait is 128 + 9.
-    let waited = job_cmd(&host, "wait", &["dup", "--timeout", "10"], 20);
-    let said = String::from_utf8_lossy(&waited.stderr);
-    assert_eq!(waited.status.code(), Some(137), "{said}");
-    assert!(said.contains("killed 9"), "{said}");
-    assert_eq!(code(&["--name", "dup", "--", "echo", "second"]), Some(0));
-    let second = || job_cmd(&host, "wait", &["dup", "--timeout", "10"], 20);
-    assert!(second().status.success() && second().stdout == b"second\n");
-    // A folder to start in that is not there is 126, and is refused before the ended run of
-    // that name is removed; a program that is not there is 127, and leaves no folder.
-    let nowhere = ["-C", "/no/such/koh-job-dir", "--name", "dup", "--", "true"];
-    assert_eq!(code(&nowhere), Some(126));
-    assert_eq!(second().stdout, b"second\n");
-    assert_eq!(
-        code(&["--name", "nf", "--", "/no/such/koh-job-prog"]),
-        Some(127)
-    );
-    assert!(!host.sessions.parent().unwrap().join("koh-jobs/nf").exists());
-}
-
-#[test]
-fn job_logs_follow_ends_when_leftover_child_keeps_writing() {
-    let host = Host::start("job-follow-leftover", &[]);
-    let pid_file = host.tmp.0.join("yes.pid");
-    let guard = KillPid::new(pid_file.clone());
-    // The leader leaves a `yes` that ignores SIGHUP and goes on writing to `out`, and ends
-    // with 3: `logs -f --tail 10` ends with 3 when the leader does.
-    let script = "trap '' HUP; yes & echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exit 3";
-    let run = [
-        "--name",
-        "noisy",
-        "--",
-        "/bin/sh",
-        "-c",
-        script,
-        "_",
-        pid_file.to_str().unwrap(),
-    ];
-    assert!(job_cmd(&host, "run", &run, 20).status.success());
-    guard.pid();
-    let mut follow = host.spawned("logs", &["noisy", "--tail", "10", "-f"]);
-    let out = drain(follow.stdout.take().unwrap());
-    let st = wait_child(&mut follow, 20, "logs -f with noisy leftover child");
-    assert!(!out.join().unwrap().is_empty());
-    assert_eq!(st.code(), Some(3));
 }
 
 #[tokio::test]
@@ -3705,51 +2245,4 @@ async fn exec_stdin_reset_hangs_up_remote_command_without_false_eof() {
     );
     client.close().await;
     door.shut().await;
-}
-
-#[test]
-fn output_last_and_the_recipes_last_keep_trailing_blank_lines() {
-    let host = Host::start("trailing-blanks", &[]);
-    let trailing = r"printf '\033[H\033[2J'; m C; printf 'A\r\n\r\n\r\n'; m 'D;0'";
-    let steps = [trailing];
-    let pane = host.session("tb", &marks_by_steps(&steps), "$");
-    let (_, help, _) = koh(&host.tmp.0, &["help-agents"]);
-    let script = host.tmp.0.join("sessions.sh");
-    fs::write(&script, &help[help.find("#!/bin/sh").unwrap()..]).unwrap();
-    stepped(&pane, 1);
-    until("the marked command ended", || {
-        host.asked("sessions", &[]).1.contains("\texit=0\t")
-    });
-    let (_, out_last, err) = host.asked("output", &["--session", "tb", "--last"]);
-    assert_eq!(out_last, "A\n\n\n", "{err}");
-    let recipe_last = Command::new("sh")
-        .arg(&script)
-        .args(["last", pane.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&recipe_last.stdout), "A\n\n\n");
-}
-
-#[test]
-fn serve_refuses_shared_default_state_dir_in_tmpdir() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let tmp = TempDir::new("shared-state");
-    let key = new_key(&tmp, "client.key");
-    let mine = fs::metadata(&tmp.0).unwrap().uid();
-    let precreated = tmp.0.join(format!("koh-{mine}"));
-    fs::create_dir_all(&precreated).unwrap();
-    fs::set_permissions(&precreated, fs::Permissions::from_mode(0o777)).unwrap();
-    // (Bounded: a serve that takes the folder serves on, and is the failure.)
-    let mut serve = Command::new(env!("CARGO_BIN_EXE_koh"))
-        .args(["serve", "--direct", "127.0.0.1:0", "--no-relay", "--allow"])
-        .arg(key.public().to_string())
-        .env("KOH_CONFIG_DIR", tmp.0.join("served_cfg"))
-        .env("TMPDIR", &tmp.0)
-        .env_remove("XDG_RUNTIME_DIR")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let ended = wait_child(&mut serve, 20, "serve on a shared state directory");
-    assert_eq!(ended.code(), Some(i32::from(Exit::REFUSED.0)));
 }

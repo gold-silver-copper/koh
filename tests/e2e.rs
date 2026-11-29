@@ -126,18 +126,17 @@ fn exec_keeps_binary_stdout_and_stderr_apart_and_a_line_with_a_leading_dash_is_a
         (out.status.code(), (out.stdout, out.stderr)),
         (Some(42), printed)
     );
-    // `exec --sh` and `rsh` run a line that begins with `-` as `/bin/sh -c -- LINE`.
+    // `exec --sh` runs a line that begins with `-` as `/bin/sh -c -- LINE`.
     let line = "-nosuchcmd 2>/dev/null; echo dash-ok";
-    let exec = ["exec", id, "--direct", &addr, "--sh", line];
-    let rsh = ["rsh", "--direct", &addr, id, line];
-    for args in [&exec[..], &rsh[..]] {
-        let out = run_bounded(&mut host.koh(args), 20, args[0]);
-        assert_eq!(
-            (out.status.code(), out.stdout),
-            (Some(0), b"dash-ok\n".to_vec()),
-            "{args:?}"
-        );
-    }
+    let out = run_bounded(
+        &mut host.koh(&["exec", id, "--direct", &addr, "--sh", line]),
+        20,
+        "exec",
+    );
+    assert_eq!(
+        (out.status.code(), out.stdout),
+        (Some(0), b"dash-ok\n".to_vec())
+    );
 }
 
 /// `koh connect` as a person runs it, in a terminal of the test's own (a pty): what it drew there
@@ -727,6 +726,25 @@ impl Host {
         InTerminal::connect_on(pty, &config, &runtime, &args, its)
     }
 
+    /// `koh connect --session NAME` to this server, in a terminal of the test's.
+    fn session(&self, name: &str) -> InTerminal {
+        let addr = self.addr();
+        let args = [self.id.as_str(), "--direct", &addr, "--session", name];
+        let (config, runtime) = (self.tmp.0.join("cli_cfg"), self.tmp.0.join("crun"));
+        InTerminal::connect(&config, &runtime, &args)
+    }
+
+    /// `koh WORD SERVER MORE...` to this server: how it ended, and what it printed.
+    fn said(&self, word: &str, more: &[&str]) -> (Option<i32>, String) {
+        let addr = self.addr();
+        let mut koh = self.koh(&[word, &self.id, "--direct", &addr]);
+        let out = run_bounded(koh.args(more), 20, word);
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+
     /// A `koh` of the client's, with its key and a runtime directory of its own.
     fn koh(&self, args: &[&str]) -> Command {
         let mut koh = Command::new(env!("CARGO_BIN_EXE_koh"));
@@ -815,6 +833,88 @@ fn koh_connect_runs_its_program_again_when_the_link_comes_back() {
     }
     tty.types(b"exit 3\n");
     assert_eq!(tty.ends(), Some(3));
+}
+
+/// Types into a session's shell that it writes its pid to `file`: the shell is killed when the
+/// guard goes, however the test ends (and its session with it).
+fn shell_of(tty: &mut InTerminal, file: &Path) -> (KillPid, String) {
+    tty.types(format!("echo $$ > '{}'\n", file.display()).as_bytes());
+    let shell = KillPid::new(file.to_path_buf());
+    let pid = shell.pid();
+    (shell, pid)
+}
+
+#[test]
+fn a_session_outlives_its_client_and_koh_serve_and_ends_with_its_program() {
+    let mut host = Host::start("sess", &[]);
+    let mut first = host.session("work");
+    let (mut shell, pid) = shell_of(&mut first, &host.tmp.0.join("shell.pid"));
+    first.types(b"echo first-''drawn\n");
+    first.until("the shell runs", |tty| tty.drew(0, b"first-drawn"));
+    // Its client killed, the session lives on: a new client is shown its screen as it is, and
+    // types into the same shell.
+    drop(first);
+    let mut tty = host.session("work");
+    tty.until("the screen is redrawn", |tty| tty.drew(0, b"first-drawn"));
+    let same = format!("same-{pid}");
+    tty.types(b"echo same-$$\n");
+    tty.until("the same shell", |tty| tty.drew(0, same.as_bytes()));
+    // `koh serve` restarted: the client attaches again by itself, and is redrawn.
+    let drawn = tty.drawn.len();
+    host.stop_by("-TERM");
+    tty.until("link down", |tty| tty.drew(drawn, b"no link"));
+    host.serve();
+    tty.until("redrawn after the restart", |tty| {
+        tty.drew(drawn, same.as_bytes())
+    });
+    tty.types(b"echo again-$$\n");
+    let again = format!("again-{pid}");
+    tty.until("the same shell again", |tty| {
+        tty.drew(drawn, again.as_bytes())
+    });
+    assert_eq!(
+        host.said("sessions", &[]),
+        (Some(0), "work\tattached\n".into())
+    );
+    // The program's end is the session's: its socket goes, and so does it.
+    tty.types(b"exit 4\n");
+    assert_eq!(tty.ends(), Some(4));
+    shell.dead_within(5, "the session's shell");
+    assert_eq!(host.said("sessions", &[]), (Some(0), String::new()));
+    assert_eq!(names_in(&host.tmp.0.join("run/koh/sessions")), [""; 0]);
+    let output = host.said("output", &["--session", "work"]);
+    assert_eq!(output.0, Some(127));
+}
+
+#[test]
+fn two_clients_share_a_session_and_a_redraw_has_the_alternate_screen_and_modes() {
+    let host = Host::start("sess-two", &[]);
+    let mut one = host.session("two");
+    let (_shell, _) = shell_of(&mut one, &host.tmp.0.join("shell.pid"));
+    one.types(b"printf '\\033[?1049h\\033[?2004h\\033[?1002hon-%s\\n' alt\n");
+    one.until("the alternate screen", |tty| tty.drew(0, b"on-alt"));
+    // A second client is drawn the screen as it is: the alternate one, and the modes set.
+    let mut two = host.session("two");
+    two.until("the redraw", |tty| {
+        tty.drew(0, b"\x1b[?1049h") && tty.drew(0, b"\x1b[?2004h") && tty.drew(0, b"\x1b[?1002h")
+    });
+    two.until("the alternate screen's text", |tty| {
+        let alt = tty.drawn.windows(8).position(|at| at == b"\x1b[?1049h");
+        alt.is_some_and(|at| tty.drew(at, b"on-alt"))
+    });
+    // What either types is the session's, and both are shown what it draws.
+    let drawn = one.drawn.len();
+    two.types(b"echo from-''two\n");
+    one.until("the first client is shown it", |tty| {
+        tty.drew(drawn, b"from-two")
+    });
+    let (code, screen) = host.said("output", &["--session", "two"]);
+    assert!(
+        code == Some(0) && screen.contains("from-two") && screen.contains("on-alt"),
+        "{screen}"
+    );
+    one.types(b"exit\n");
+    assert_eq!((one.ends(), two.ends()), (Some(0), Some(0)));
 }
 
 /// A program that takes what is typed as it is typed, into the file `out`: it says READY once
@@ -1189,13 +1289,7 @@ fn box_sh(host: &Host, script: &str) {
         .env("KOH_CONFIG_DIR", host.tmp.0.join("cli_cfg"))
         .env("XDG_RUNTIME_DIR", host.tmp.0.join("crun"))
         .env("XDG_CONFIG_HOME", host.tmp.0.join("xdg_cfg"))
-        .env("HOME", host.tmp.0.join("home"))
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1");
-    for who in ["AUTHOR", "COMMITTER"] {
-        sh.env(format!("GIT_{who}_NAME"), "test")
-            .env(format!("GIT_{who}_EMAIL"), "test@example.com");
-    }
+        .env("HOME", host.tmp.0.join("home"));
     let out = run_bounded(&mut sh, 120, "box_sh");
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     assert!(
@@ -1214,7 +1308,7 @@ fn exec_exits_when_remote_command_ends_even_with_open_stdin() {
     // Its standard input a pipe that stays open: the command's end is koh's, with all it
     // printed (more than a pipe holds, too).
     let awk = "BEGIN { for (i = 0; i < 4096; i++) printf \"0123456789abcdef0123456789abcdef\\n\" }";
-    let ways: [(&[&str], i32, Vec<u8>); 3] = [
+    let ways: [(&[&str], i32, Vec<u8>); 2] = [
         (
             &[
                 "exec",
@@ -1231,17 +1325,6 @@ fn exec_exits_when_remote_command_ends_even_with_open_stdin() {
             &["exec", &host.id, "--direct", &addr, "--", "awk", awk],
             0,
             b"0123456789abcdef0123456789abcdef\n".repeat(4096),
-        ),
-        (
-            &[
-                "rsh",
-                "--direct",
-                &addr,
-                &host.id,
-                "printf 'rsh-hi\\n'; exit 11",
-            ],
-            11,
-            b"rsh-hi\n".to_vec(),
         ),
     ];
     for (args, code, printed) in ways {
@@ -1291,7 +1374,7 @@ fn exec_exits_when_remote_command_ends_even_with_open_stdin() {
 }
 
 #[test]
-fn exec_and_rsh_handle_nonblocking_socketpair() {
+fn exec_handles_nonblocking_socketpair() {
     use std::net::Shutdown;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -1332,7 +1415,7 @@ fn exec_and_rsh_handle_nonblocking_socketpair() {
         let cmd = format!(
             "awk 'BEGIN {{ for (i = 0; i < 15000; i++) printf \"%099d\\n\", i }}'{redir}; exit {code}"
         );
-        let mut koh = host.koh(&["rsh", "--direct", &addr, &host.id, &cmd]);
+        let mut koh = host.koh(&["exec", &host.id, "--direct", &addr, "--sh", &cmd]);
         match to_stderr {
             true => koh.stderr(OwnedFd::from(sock)),
             false => koh
@@ -1355,88 +1438,6 @@ fn exec_and_rsh_handle_nonblocking_socketpair() {
             Some(code)
         );
         assert!(reader.join().unwrap() == expected, "{to_stderr}");
-    }
-}
-
-#[test]
-fn rsh_options_rsync_and_git() {
-    let host = Host::start("rsh-e2e", &[]);
-    // Options before the host are koh's, and those it has none of are refused; after the host
-    // and after `--` they are the command's.
-    box_sh(
-        &host,
-        &format!(
-            "set +e; koh rsh box 'printf out; printf err >&2; exit 9' >o 2>e; rc=$?; set -e
-             [ \"$rc\" = 9 ]
-             [ \"$(cat o)\" = out ]
-             [ \"$(cat e)\" = err ]
-             printf 'in\\n' | koh rsh box cat >o
-             [ \"$(cat o)\" = in ]
-             koh rsh -- box printf %s --json >o
-             [ \"$(cat o)\" = --json ]
-             koh rsh --direct {addr} {id} printf ok >o
-             [ \"$(cat o)\" = ok ]
-             koh servers add -box {id} --direct {addr}
-             koh rsh -- -box printf ok >o
-             [ \"$(cat o)\" = ok ]
-             for f in -G -o -l -p --json; do
-               set +e; koh rsh \"$f\" box --json >o 2>e; rc=$?; set -e
-               [ \"$rc\" = 2 ]
-               [ ! -s o ]
-               grep -Fq -- \"$f\" e
-             done
-             set +e; koh rsh nosuchhostxyz printf %s --json >o 2>e; rc=$?; set -e
-             [ \"$rc\" = 2 ]
-             [ ! -s o ]
-             set +e; koh rsh box >o 2>e; rc=$?; set -e
-             [ \"$rc\" = 2 ]
-             grep -Fq usage e",
-            addr = host.addr(),
-            id = host.id,
-        ),
-    );
-    // A command over a request's bound (1 MiB) is a usage error, for rsh and exec (unless the
-    // system takes no such command line at all).
-    let big_word = "x".repeat(130);
-    for head in [&["rsh", "box"][..], &["exec", "box", "--"][..]] {
-        let mut over = host.koh(head);
-        over.args(std::iter::repeat_n(&big_word, 9000));
-        match over.stderr(Stdio::piped()).output() {
-            Ok(out) => assert_eq!(out.status.code(), Some(2)),
-            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ArgumentListTooLong),
-        }
-    }
-    // rsync and git through `koh rsh`, where they are installed: a binary file there and back,
-    // and a push and a clone.
-    let big: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
-    fs::create_dir_all(host.tmp.0.join("src")).unwrap();
-    fs::write(host.tmp.0.join("src/big.bin"), &big).unwrap();
-    if Command::new("rsync").arg("--version").output().is_ok() {
-        box_sh(
-            &host,
-            "rsync -a -e 'koh rsh' src/ box:dst/\nrsync -a -e 'koh rsh' box:dst/ pulled/",
-        );
-        assert_eq!(fs::read(host.tmp.0.join("home/dst/big.bin")).unwrap(), big);
-        assert_eq!(fs::read(host.tmp.0.join("pulled/big.bin")).unwrap(), big);
-    }
-    if Command::new("git").arg("--version").output().is_ok() {
-        box_sh(
-            &host,
-            "koh rsh box git init -q --bare demo.git
-             mkdir work
-             cd work
-             git init -q
-             printf 'from-git\\n' > hello.txt
-             git add hello.txt
-             git commit -qm init
-             GIT_SSH_COMMAND='koh rsh' git push box:demo.git HEAD:refs/heads/main
-             cd ..
-             GIT_SSH_COMMAND='koh rsh' git clone -b main box:demo.git cloned",
-        );
-        assert_eq!(
-            fs::read(host.tmp.0.join("cloned/hello.txt")).unwrap(),
-            b"from-git\n"
-        );
     }
 }
 

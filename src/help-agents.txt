@@ -1,14 +1,8 @@
 
-Recipes: jobs and sessions are fux's, on the server; koh runs fux as it runs any program.
-With fux installed there:
+Recipes for scripts and agents (no terminal needed but for connect):
 
-  P=$(koh exec SERVER -- fux start --out jobs/build -- make -j4)   a job: prints its pane's folder
-  koh exec SERVER -- fux wait "$P"                    until it ends: how it ended, and its code
-  koh exec SERVER -- cat "$P/out"                     what it wrote, byte for byte
-  koh exec SERVER --sh "printf 'kill 15\n' > $P/ctl"  ends it
-  S=$(koh exec SERVER -- fux start work/shell -- bash)   a session with a terminal
-  koh exec SERVER --sh "printf 'make\n' > $S/in"       types into it
-  koh exec SERVER -- cat "$S/shown/screen"            what it shows
-  koh connect SERVER -- fux view                      every pane as tabs, drawn anew after a reconnect
-
-fux's README, "A pane's files", says what every file is; `fux help` on the server has the rest.
+  koh exec SERVER --sh 'nohup make >build.log 2>&1 &'  a job that outlives its client
+  koh exec SERVER -- tail -n 20 build.log              what it wrote
+  koh connect SERVER --session work                    a shell that lives on; run again to attach
+  koh sessions SERVER                                  NAME<TAB>attached|detached, a line each
+  koh output SERVER --session work                     the text of its screen now

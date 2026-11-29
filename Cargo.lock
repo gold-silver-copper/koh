@@ -1438,6 +1438,7 @@ name = "koh"
 version = "0.19.4"
 dependencies = [
  "fux",
+ "fux-vt",
  "fuxix",
  "iroh",
  "postcard",

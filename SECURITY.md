@@ -32,7 +32,8 @@ credit reporters who want it.
 - The wire decoders and their bounds (`src/proto.rs`), on both ends.
 - Commands the server starts (`src/server.rs`, `handle_exec`; and `handle_connect`, the
   program on a pty that `koh connect` asks for, with the check of what it says of its terminal,
-  and that it is hung up with its stream).
+  and that it is hung up with its stream); and sessions (`src/session.rs`): the private folder
+  of their sockets, and the bounds on what a session keeps for a client.
 - What a server can do to a client: a terminal's output, and no more (`src/client.rs`:
   `attach`, `Console`, `reset`). koh writes the program's bytes to the
   terminal unread; the [threat model](docs/THREAT_MODEL.md) lists what a terminal lets output
@@ -43,9 +44,9 @@ credit reporters who want it.
 **Out of scope: report upstream** (dependencies koh does not author):
 
 - Transport crypto, QUIC and TLS: **iroh** and its QUIC backend, **rustls**, **ring**.
-- **`fux`**'s key reader and the system-call layer **`fuxix`** (PTYs, sessions, signals), which
-  koh links: a bug there belongs to the [fux](https://github.com/gold-silver-copper/fux)
-  project. So does fux itself where a user runs it on the server through koh.
+- **`fux`**'s key reader, the terminal emulator **`fux-vt`** that keeps a session's screen, and
+  the system-call layer **`fuxix`** (PTYs, sessions, signals), which koh links: a bug there
+  belongs to the [fux](https://github.com/gold-silver-copper/fux) project.
 - **The user's terminal emulator.** What it does with the bytes a program sends is its own:
   a server reaches its parser as `ssh` to that server would.
 

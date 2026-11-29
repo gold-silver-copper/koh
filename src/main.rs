@@ -11,11 +11,12 @@ use koh::keys::{
     PeerEntry, Role, Route, load_clients, load_or_create_key, load_servers, parse_endpoint_id,
     parse_relay_url, reset_key, save_peers, validate_peer_name,
 };
+use koh::proto::{MAX_CTRL, Request, SessionInfo, recv_msg};
 use koh::server::{ServeOptions, cap, run_serve};
 use koh::{Exit, KohError, Result};
 
 const HELP: &str = include_str!("help.txt");
-/// What `koh help-agents` says after the help: jobs and terminals as fux's, through `koh exec`.
+/// What `koh help-agents` says after the help: recipes for scripts and agents.
 const RECIPES: &str = include_str!("help-agents.txt");
 
 fn main() -> ExitCode {
@@ -85,8 +86,9 @@ async fn run(args: Vec<String>) -> Result<Exit> {
         "servers" | "clients" => cmd_peers(rest, cmd == "servers"),
         "serve" => cmd_serve(rest).await,
         "exec" => cmd_exec(rest).await,
-        "rsh" => cmd_rsh(rest).await,
         "connect" => cmd_connect(rest).await,
+        "sessions" | "output" => cmd_session(rest, cmd == "output").await,
+        "hold" if rest.len() == 1 => koh::session::hold().await.map(|()| Exit::OK),
         other => Err(KohError::usage(format!(
             "unknown command {other:?} (try `koh --help`)"
         ))),
@@ -375,36 +377,6 @@ async fn cmd_exec(args: &[String]) -> Result<Exit> {
     run_exec(&server, &opts, argv, cwd).await
 }
 
-async fn cmd_rsh(args: &[String]) -> Result<Exit> {
-    const USAGE: &str =
-        "usage: koh rsh [--key-file PATH] [--direct IP:PORT] [--relay-url URL] HOST WORD...";
-    let mut opts = DialOptions::default();
-    let mut i = 0;
-    while let Some(a) = args.get(i).map(String::as_str) {
-        if a == "--" || !a.starts_with('-') {
-            break;
-        }
-        if parse_common_dial(args, &mut i, &mut opts)? {
-            i += 1;
-            continue;
-        }
-        return Err(KohError::usage(format!(
-            "rsh does not support option {a:?} (only --key-file, --direct, --relay-url before HOST)"
-        )));
-    }
-    if args.get(i).map(String::as_str) == Some("--") {
-        i += 1;
-    }
-    let Some(host) = args.get(i) else {
-        return Err(KohError::usage(USAGE));
-    };
-    let words = args.get(i + 1..).unwrap_or_default();
-    if words.is_empty() {
-        return Err(KohError::usage(USAGE));
-    }
-    run_exec(host, &opts, sh_argv(words.join(" ")), None).await
-}
-
 /// `koh connect`.
 async fn cmd_connect(args: &[String]) -> Result<Exit> {
     let mut server = None;
@@ -412,15 +384,59 @@ async fn cmd_connect(args: &[String]) -> Result<Exit> {
     let (opts, argv) = parse_dial_args(args, true, |a, args, i| {
         match a {
             "-C" | "--cwd" => asks.cwd = Some(take_opt(args, i, a)?),
+            "--session" => asks.session = Some(take_opt(args, i, a)?),
             _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
             _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
         }
         Ok(())
     })?;
     asks.argv = argv;
-    let server =
-        server.ok_or_else(|| KohError::usage("usage: koh connect SERVER [-C DIR] [-- PROG...]"))?;
+    let usage = "usage: koh connect SERVER [--session NAME] [-C DIR] [-- PROG...]";
+    let server = server.ok_or_else(|| KohError::usage(usage))?;
     let client = Client::connect_view(&server, &opts).await?;
     let code = client.connect_interactive(asks).await?;
     Ok(Exit(u8::try_from(code).unwrap_or(1)))
+}
+
+/// `koh sessions SERVER`, and `koh output SERVER --session NAME` (`output`).
+async fn cmd_session(args: &[String], output: bool) -> Result<Exit> {
+    let (mut server, mut session) = (None, None);
+    let (opts, _) = parse_dial_args(args, false, |a, args, i| {
+        match a {
+            "--session" if output => session = Some(take_opt(args, i, a)?),
+            _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
+            _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
+        }
+        Ok(())
+    })?;
+    let req = match (server.is_some(), session) {
+        (true, None) if !output => Request::Sessions,
+        (true, Some(session)) => Request::Output { session },
+        _ if output => return Err(KohError::usage("usage: koh output SERVER --session NAME")),
+        _ => return Err(KohError::usage("usage: koh sessions SERVER")),
+    };
+    let client = Client::connect(server.as_deref().unwrap_or_default(), &opts).await?;
+    let said = async {
+        let (_send, mut recv) = client.request(&req).await?;
+        let mut out = std::io::stdout().lock();
+        if output {
+            let screen: String = recv_msg(&mut recv, MAX_CTRL).await?;
+            for line in screen.lines() {
+                let _ = writeln!(out, "{}", fux::plain(line));
+            }
+        } else {
+            for s in recv_msg::<Vec<SessionInfo>>(&mut recv, MAX_CTRL).await? {
+                let attached = if s.attached > 0 {
+                    "attached"
+                } else {
+                    "detached"
+                };
+                let _ = writeln!(out, "{}\t{attached}", s.name);
+            }
+        }
+        Ok(Exit::OK)
+    };
+    let said = said.await;
+    client.close().await;
+    said
 }

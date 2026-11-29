@@ -43,12 +43,15 @@ a QUIC handshake: the transport does not know the allowlist.
 
 ## 2. A client with an allowed key
 
-It is the server's user: it runs any command (`koh exec`, `koh rsh`), and any program on a pty
-of the server's (`koh connect`). There is no narrower key, and there is nothing to escalate to;
-to separate trust, run `koh serve` under another user account or on another machine. A program
-`koh connect` runs is the client's for as long as its stream lasts: when the stream ends (the
-client left, or the link went) its process group is hung up, as an exec's is. Nothing of it is
-kept.
+It is the server's user: it runs any command (`koh exec`), and any program on a pty of the
+server's (`koh connect`). There is no narrower key, and there is nothing to escalate to; to
+separate trust, run `koh serve` under another user account or on another machine. A program
+`koh connect` runs with no `--session` is the client's for as long as its stream lasts: when the
+stream ends (the client left, or the link went) its process group is hung up, as an exec's is.
+With `--session NAME` it is a session's (`src/session.rs`): a process of its own, `koh hold
+NAME`, keeps the pty, the program and an emulator of its screen, and lives on without a client
+and across restarts of `koh serve` until the program ends. Any allowed key may attach to any
+session, list them (`koh sessions`) and read a screen (`koh output`): they are the user's.
 
 - **Bounds:** a message is refused before it is read past its length (`src/proto.rs`): 512
   bytes for a proof; 1 MiB for a request and the answer that it was taken; 256 KiB for a piece
@@ -59,6 +62,9 @@ kept.
   what the program does not take waits in QUIC's window and the pty's buffer, not in koh. What
   the program draws is sent 8 KiB a message as the link takes it, and nothing of it is kept. A
   message that is more than it should be, or one that has bytes after it, ends the stream.
+  A session keeps its screen and no history, and at most 1 MiB not yet taken for each client
+  attached: past that it is dropped, and the client is sent the screen anew in its place. A
+  session's name is one plain word of at most 64 bytes, and names its socket.
 - **Not bounded:** what a command or a program it runs uses.
 - **Allowlist (`clients`).** Every line must be `NAME ID` (plus blank lines and `#` comments).
   Any other line (including an older `cp=…` or `exec=…` line) grants no access: its key is
@@ -83,7 +89,8 @@ kept.
 
 A wrong endpoint id, or a host someone else now controls.
 
-- **A terminal from it** (`koh connect`) is what a terminal's output is, and no more. What
+- **A terminal from it** (`koh connect`) is what a terminal's output is, and no more (a
+  session's redraw is that too: the server makes it, and may make it what it likes). What
   the server sends as drawn is written to the user's terminal as it came, 16 KiB a message;
   koh reads none of it but for whether it pushes keyboard flags, and nothing of it is a file,
   a folder, a script or a command on the client. Beside those bytes koh takes one thing from
@@ -133,6 +140,11 @@ A wrong endpoint id, or a host someone else now controls.
 Not defended against: koh trusts the machines it runs on. The key file is 0600 in a directory
 that koh makes 0700 and refuses if group or others may write to it; whose directory it is, koh
 does not check, and a key that is a symlink is read as the file it leads to (`src/keys.rs`).
-`koh serve` keeps nothing on disk but its key and lists: a program `koh connect` runs, and a
-command `koh exec` runs, is a child of it and is hung up when its stream ends. On a client
-`koh connect` leaves nothing.
+`koh serve` keeps on disk its key and lists, and a session's socket while the session lives:
+in `STATE/sessions` (`STATE` is `$XDG_RUNTIME_DIR/koh`, else `koh-UID` in the temporary
+folder), which koh makes 0700 and refuses if it is another user's or others can enter it (and
+`STATE` if they can write to it). A local process of the same user can reach a session's
+socket, and so type into its program, as it could the program itself. A command `koh exec`
+runs, and a program `koh connect` runs with no session, is a child of `koh serve` and is hung
+up when its stream ends; a session is not, and ends with its program. On a client `koh
+connect` leaves nothing.

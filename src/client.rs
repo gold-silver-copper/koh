@@ -33,11 +33,13 @@ pub struct DialOptions {
     pub relay: Option<RelayUrl>,
 }
 
-/// What `koh connect` runs on the server: the program (none is the server's shell), and where.
+/// What `koh connect` runs on the server: the program (none is the server's shell), and where;
+/// in the session of that name, if one is named.
 #[derive(Clone, Debug, Default)]
 pub struct ConnectOptions {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
+    pub session: Option<String>,
 }
 
 pub struct Client {
@@ -375,8 +377,9 @@ impl Client {
     }
 
     /// The program from its first run to its end: shown while the link holds, and run anew
-    /// when it does not. While there is no link the terminal is its own again and says so; what
-    /// is typed then is held for the next run, but the key that leaves, which leaves at once.
+    /// when it does not (in a session, attached to again and redrawn). While there is no link
+    /// the terminal is its own again and says so; what is typed then is held for the next run,
+    /// but the key that leaves, which leaves at once.
     async fn session(&mut self, opts: ConnectOptions, console: &mut Console) -> Result<i32> {
         let mut keys = Keys::default();
         let term = std::env::var("TERM").unwrap_or_default();
@@ -386,6 +389,8 @@ impl Client {
             term: if named { term } else { String::new() },
             argv: opts.argv,
             cwd: opts.cwd,
+            session: opts.session,
+            create: true,
         };
         let mut attempt = 0;
         loop {
@@ -413,7 +418,11 @@ impl Client {
                 }
             };
             let (mut send, mut recv) = match answer {
-                Ok(streams) => streams,
+                // (A session is started once: one that ended while there was no link is gone.)
+                Ok(streams) => {
+                    asks.create = false;
+                    streams
+                }
                 Err((false, _)) => {
                     attempt += 1;
                     console.say(NO_LINK).await;

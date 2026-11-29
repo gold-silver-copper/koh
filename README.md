@@ -1,12 +1,13 @@
 # koh
 
-Ultra-minimal peer-to-peer remote shell and remote terminals over [iroh](https://iroh.computer)
-QUIC. Persistent sessions and jobs are [`fux`](https://github.com/gold-silver-copper/fux)'s, on
-the server: koh runs it like any other program.
+Ultra-minimal peer-to-peer remote shell over [iroh](https://iroh.computer) QUIC: ssh's exec
+and terminal with no ports to open and no DNS, and mosh-like named sessions that outlive the
+link, the client and restarts of `koh serve`. The server needs koh alone: no fux, tmux or
+screen.
 
-Rewritten from scratch on `fux` 0.45 and `fuxix` 0.13 (about 2,750 non-test Rust lines in `src/*.rs`, 2,950 including unit tests, down from ~22,000):
+Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,150 non-test Rust lines in `src/*.rs`, down from ~22,000):
 
-- **Layer 1 — Transport & Auth:** iroh QUIC (`koh/22`) with TLS-bound Ed25519 client proofs,
+- **Layer 1 — Transport & Auth:** iroh QUIC (`koh/23`) with TLS-bound Ed25519 client proofs,
   using `~/.config/koh/{client.key,server.key,servers,clients}`. An allowed key is the server's
   user; any `clients` line that is not `NAME ID` grants no access and is ignored (a non-UTF-8
   `clients` file is rejected whole).
@@ -20,53 +21,41 @@ Rewritten from scratch on `fux` 0.45 and `fuxix` 0.13 (about 2,750 non-test Rust
     network path that is down), the remote command is noticed only when the link's idle timeout
     runs out (about 15–20 s). A child that leaves the command's process group is not signalled on
     hangup.
-  - `koh rsh HOST WORD…`: ssh's argument shape over `exec` (`WORD…` joined with spaces and run via
-    `/bin/sh -c --` on the server; same streams and remote exit status), so `rsync -e 'koh rsh'`
-    and `GIT_SSH_COMMAND='koh rsh'` work with no wrapper. Accepts only `--key-file`, `--direct`,
-    `--relay-url`, and `--` before `HOST`; ssh options such as `-l`, `-p`, and `-o` exit 2. An
-    address with a user (`git@box:repo.git`) is not understood; use the server's saved name as the
-    host (`box:repo.git`). If your git configuration sets `ssh.variant = ssh`, pass
-    `git -c ssh.variant=simple` so git does not add `-o`. A remote path containing non-UTF-8 bytes
-    needs rsync's `-s` (push and pull; koh requires UTF-8 command-line arguments). When the server
-    cannot receive the close (as above), an interrupted `rsync --partial` can outlive the client
-    until the idle timeout and rename its piece over a later run.
+  - A job that outlives its client is a command that leaves the group:
+    `koh exec box --sh 'nohup make >build.log 2>&1 &'`. For rsync and git, use ssh.
 - **Layer 3 — A terminal: `koh connect`:**
   - `koh connect SERVER [-C DIR] [-- PROG…]` runs `PROG` (with none, the server's shell, as a
     login shell: `--shell`, else `$SHELL`, else `/bin/sh`) on a pty of the server's, of your
     terminal's size and with your `TERM`, and relays it, as ssh does: what it draws is written
-    to your terminal as it comes, and what you type is typed into it. It has no name and is
-    kept nowhere: each `koh connect` is a run of its own, and it ends with its program, with
-    its status (128 + N if signal N ended it).
+    to your terminal as it comes, and what you type is typed into it. It ends with its program,
+    with its status (128 + N if signal N ended it).
   - Leave it with `Ctrl-] .` (`Ctrl-] Ctrl-]` types one Ctrl-]; any other key after it is
     typed after it). That is koh's one key, as `~.` is ssh's: `koh connect` reads it where you
     type it, in whatever form your terminal sends it, so it leaves with a link or without one,
     and also while the program reads nothing. What you typed before it is typed before koh
-    leaves, where there is a link: it has a second for that. Leaving, a closed terminal, or
-    SIGTERM ends koh with 0 and hangs the program's process group up, as `koh exec` does.
-    Every other key is the program's.
+    leaves, where there is a link: it has a second for that. Every other key is the program's.
   - **Without a link** koh says so and dials again: `koh: no link; reconnecting`, on your
     terminal's own screen, which is put back the moment the link is lost (nothing of the
     program's stays on: not the mouse, not the alternate screen, not kitty keyboard flags it
-    pushed). A link that is silent is known to be lost after eight seconds. When the link is
-    back, **the command is run again**: the old run was hung up with the link. What you typed
-    while there was no link (64 KiB at most) is typed into the new run; what was on its way
-    when the link died may be lost.
-  - So for a session that outlives the link, run something that keeps one on the server:
-    `koh connect box -- fux view` shows fux's panes there, and after a reconnect the new
-    `fux view` draws them again as they are.
-
-### Persistent jobs and sessions: `fux` on the server
-
-koh has no jobs and no sessions of its own. Install `fux` on the server and drive it through
-`koh exec`; a pane is a folder of plain files that a script there reads (fux's README, "A
-pane's files"):
-
-```sh
-P=$(koh exec box -- fux start --out jobs/build -- make -j4)   # a job: prints its pane's folder
-koh exec box -- fux wait "$P"                                 # until it ends: how it ended
-koh exec box -- cat "$P/out"                                  # what it wrote, byte for byte
-koh connect box -- fux view                                   # every pane, as tabs
-```
+    pushed). A link that is silent is known to be lost after eight seconds. What you typed
+    while there was no link (64 KiB at most) is typed when the link is back; what was on its
+    way when the link died may be lost.
+  - **With no session** the run has no name and is kept nowhere: leaving, a closed terminal,
+    SIGTERM or a lost link hangs the program's process group up, as `koh exec` does, and
+    after a reconnect **the command is run again**.
+  - **A session:** `koh connect SERVER --session NAME [-- PROG…]` attaches to the session
+    `NAME`, and starts it with `PROG` if none of that name lives. A session is a process of its
+    own on the server, `koh hold NAME`, that owns the pty, the program and a terminal emulator
+    (`fux-vt`) of its screen; `koh serve` reaches it through a socket in a private folder
+    (`$XDG_RUNTIME_DIR/koh/sessions/NAME`). Leaving or losing the link leaves the program
+    running. On every attach koh draws the screen as the emulator has it (its rows with their
+    colours, the alternate screen, the cursor, and the modes the program set: bracketed
+    paste, mouse, application keys), then passes the program's bytes through; a client that
+    falls more than 1 MiB behind is sent the screen anew in place of what it missed. After a
+    lost link koh attaches again by itself. Any number of terminals may show one session. The
+    session ends when its program does, and its socket with it.
+  - `koh sessions SERVER` lists the sessions that live (`NAME<TAB>attached|detached`), and
+    `koh output SERVER --session NAME` prints the text of a session's screen.
 
 ## Quick start
 
@@ -81,14 +70,11 @@ koh serve
 # Client: save server and use it
 koh servers add box <server-id>
 koh exec box -- uname -a
-rsync -a --delete --exclude target -e 'koh rsh' src/ box:dst/
-rsync -a -e 'koh rsh' box:dst/ dst/
-koh rsh box git init -q --bare repo.git
-GIT_SSH_COMMAND='koh rsh' git push box:repo.git HEAD:refs/heads/main
-GIT_SSH_COMMAND='koh rsh' git clone -b main box:repo.git
-tar -C src -cf - . | koh rsh box 'mkdir -p dst && tar -C dst -xf -'
-koh connect box
-koh connect box -- fux view            # fux's panes on the server, redrawn after a reconnect
+tar -C src -cf - . | koh exec box --sh 'mkdir -p dst && tar -C dst -xf -'
+koh connect box                        # a shell, as ssh gives one
+koh connect box --session work         # a shell that lives on: run it again to come back
+koh sessions box
+koh output box --session work
 ```
 
 ## `koh serve` under systemd
@@ -106,7 +92,7 @@ After=network-online.target
 ExecStart=%h/.cargo/bin/koh serve
 Restart=always
 RestartSec=5
-# Stopping or restarting the service ends `koh serve` alone: fux panes it started live on.
+# Stopping or restarting the service ends `koh serve` alone: its sessions live on.
 KillMode=process
 
 [Install]
@@ -116,8 +102,8 @@ WantedBy=default.target
 ```sh
 systemctl --user daemon-reload
 systemctl --user enable --now koh
-loginctl enable-linger        # else logging out of the server ends the service and its panes
+loginctl enable-linger        # else logging out of the server ends the service and its sessions
 ```
 
 Run `koh --help` for the complete command reference and exit-code contract; `koh help-agents`
-is the same and, after it, recipes: jobs and sessions as fux's, through `koh exec`.
+is the same and, after it, recipes for scripts and agents.

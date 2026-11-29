@@ -1,4 +1,4 @@
-//! koh: ultra-minimal peer-to-peer remote shell and remote terminals over iroh QUIC.
+//! koh: ultra-minimal peer-to-peer remote shell and mosh-like sessions over iroh QUIC.
 #![forbid(unsafe_code)]
 
 pub mod client;
@@ -6,6 +6,7 @@ pub mod keys;
 pub mod net;
 pub mod proto;
 pub mod server;
+pub mod session;
 
 use std::fmt;
 

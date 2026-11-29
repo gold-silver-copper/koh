@@ -1,4 +1,4 @@
-//! Wire protocol for koh/22 over iroh QUIC bidirectional streams.
+//! Wire protocol for koh/23 over iroh QUIC bidirectional streams.
 //! Every message is length-prefixed (`u32` big-endian) postcard with strict byte bounds.
 
 use iroh::endpoint::{RecvStream, SendStream};
@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Exit, KohError, Result};
 
-/// ALPN for the `koh/22` wire protocol.
-pub const ALPN: &[u8] = b"koh/22";
+/// ALPN for the `koh/23` wire protocol.
+pub const ALPN: &[u8] = b"koh/23";
 
 pub const MAX_PROOF: usize = 512;
 pub const MAX_CTRL: usize = 1 << 20; // 1 MiB
@@ -41,10 +41,24 @@ pub enum Request {
         cwd: Option<String>,
     },
     Connect(Connect),
+    /// The sessions that live: answered `Ok`, then a `Vec<SessionInfo>`.
+    Sessions,
+    /// A session's screen as text: answered `Ok`, then a `String`.
+    Output {
+        session: String,
+    },
+}
+
+/// A session that lives, and how many clients are attached to it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub name: String,
+    pub attached: u32,
 }
 
 /// Asks for a program on a pty of the server's: answered `Ok`, then what the program draws
-/// (`ViewOutput`) against what is typed (`ViewInput`). Nothing names it: each is a new run.
+/// (`ViewOutput`) against what is typed (`ViewInput`). With no session each is a new run; with
+/// one it is that session's program, started if `create` and none of that name lives.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Connect {
     /// The client's terminal: its size now, and its `TERM`.
@@ -53,6 +67,8 @@ pub struct Connect {
     /// The program; none is the server's shell.
     pub argv: Vec<String>,
     pub cwd: Option<String>,
+    pub session: Option<String>,
+    pub create: bool,
 }
 
 /// Initial server status reply to any `Request`.

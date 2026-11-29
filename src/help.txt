@@ -1,8 +1,7 @@
-koh — peer-to-peer remote shell and remote terminals over iroh QUIC.
+koh — peer-to-peer remote shell and mosh-like sessions over iroh QUIC.
 
 SERVER is a saved name (`koh servers add NAME ID [--direct IP:PORT | --relay-url URL]`) or an
-endpoint id. Only `connect` needs a terminal. `koh help-agents` is this and recipes for jobs and
-sessions, which are fux's on the server.
+endpoint id. Only `connect` needs a terminal. `koh help-agents` is this and recipes for scripts.
 
 Keys & peers:
   koh id [client|server]                         print the client id the server should allow (or server)
@@ -15,26 +14,26 @@ Keys & peers:
 Raw commands (no PTY; separate stdout/stderr; stdin EOF; group hangup on disconnect):
   koh exec SERVER [-C DIR] -- PROG ARG...
   koh exec SERVER [-C DIR] --sh 'SHELL LINE'
-  koh rsh HOST WORD...                           ssh-shaped exec (words joined with spaces for sh -c --)
-            rsync -a --delete --exclude target -e 'koh rsh' src/ box:dst/
-            GIT_SSH_COMMAND='koh rsh' git clone box:repo.git
-            tar -C src -cf - . | koh rsh box 'mkdir -p dst && tar -C dst -xf -'
-            (only --key-file, --direct, --relay-url, -- before HOST; ssh flags like -l/-p/-o exit 2)
 
-A terminal (a PTY on the server; nothing is kept there):
-  koh connect SERVER [-C DIR] [-- PROG ARG...]
+A terminal (a PTY on the server):
+  koh connect SERVER [--session NAME] [-C DIR] [-- PROG ARG...]
             runs PROG, or the server's shell as a login shell, on a pty of this terminal's
             size and TERM. Leave with Ctrl-] . (Ctrl-] twice types one): koh's one key. Every
             other key is the program's. Ends with the program: its status, 128+N if signal N
-            ended it. Left, the program's group is hung up. While there is no link koh says
-            so and dials again, and then runs PROG again: what is typed meanwhile is held
-            (64 KiB) for the new run, and Ctrl-] . leaves then too.
-            `koh connect SERVER -- fux view` is a session that outlives the link: fux's.
+            ended it. While there is no link koh says so and dials again: what is typed
+            meanwhile is held (64 KiB), and Ctrl-] . leaves then too.
+            With no --session, leaving hangs the program's group up, and after a lost link
+            PROG is run again. With --session NAME, the session NAME (started with PROG if
+            none lives) is attached to and drawn as it is; it lives on when koh leaves, the
+            link goes or `koh serve` restarts, until its program ends. Two terminals may
+            show one session.
+  koh sessions SERVER                            the sessions that live: NAME<TAB>attached|detached
+  koh output SERVER --session NAME               the text of a session's screen
 
 Global options: --key-file PATH, --direct IP:PORT, --relay-url URL
                 Errors go to stderr (`koh: ...`), and the exit code below says which kind.
 Exit codes: 0 ok, 1 failed (or write error), 2 usage, 3 unreachable, 4 refused, 75 busy,
             124 timeout, 126 cannot start, 127 not found, 128+N signal (141 broken pipe),
             255 koh internal error (or exec link lost / no exit status after connecting).
-            (`exec`, `rsh` and `connect` exit with the remote command's exit status.)
+            (`exec` and `connect` exit with the remote command's exit status.)
             `koh serve` exits 75 when another `koh serve` already holds its key.

@@ -6,7 +6,7 @@ rust-version = "1.95"
 license = "MIT"
 authors = ["Stephen Korzen <stephen.korzen@gmail.com>"]
 repository = "https://github.com/gold-silver-copper/koh"
-description = "Ultra-minimal peer-to-peer remote shell and remote terminals over iroh QUIC"
+description = "Ultra-minimal peer-to-peer remote shell and mosh-like sessions over iroh QUIC"
 readme = "README.md"
 keywords = ["remote", "shell", "terminal", "iroh", "fux"]
 categories = ["command-line-utilities", "network-programming"]
@@ -14,6 +14,7 @@ include = ["/src/**", "/README.md", "/COPYING", "/SECURITY.md", "/docs/THREAT_MO
 
 [dependencies]
 fux = "0.45.2"
+fux-vt = "0.20.1"
 fuxix = "0.13.0"
 iroh = "=1.3.0"
 postcard = { version = "=1.1.3", default-features = false, features = ["use-std"] }

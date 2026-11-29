@@ -25,9 +25,10 @@ use crate::keys::{
 use crate::net::{bind_server, close_with, verify_client};
 use crate::proto::{
     CloseCode, Connect, ExecServerMsg, MAX_CHUNK, MAX_CTRL, Reply, Request, VIEW_FRAME, ViewInput,
-    ViewOutput, recv_msg, send_msg,
+    ViewOutput, ViewSize, recv_msg, send_msg,
 };
-use crate::{Exit, KohError, Result, after};
+use crate::{Exit, KohError, Result, after, session};
+use serde::{Deserialize, Serialize};
 
 pub struct ServeOptions {
     pub key_file: Option<PathBuf>,
@@ -316,7 +317,24 @@ async fn dispatch(
             let dir = resolve_cwd(cwd.as_deref())?;
             handle_exec(&argv, &dir, send, recv).await
         }
-        Request::Connect(asked) => handle_connect(asked, &state.shell, send, recv).await,
+        Request::Connect(asked) => match asked.session.clone() {
+            Some(name) => {
+                let create = asked.create;
+                let start = Start::of(asked, &state.shell)?;
+                session::connect(&name, start, create, send, recv).await
+            }
+            None => handle_connect(Start::of(asked, &state.shell)?, send, recv).await,
+        },
+        Request::Sessions => {
+            let list = session::list().await?;
+            send_msg(send, &Reply::Ok, MAX_CTRL).await?;
+            send_msg(send, &list, MAX_CTRL).await
+        }
+        Request::Output { session } => {
+            let screen = session::screen(&session).await?;
+            send_msg(send, &Reply::Ok, MAX_CTRL).await?;
+            send_msg(send, &screen, MAX_CTRL).await
+        }
     }
 }
 
@@ -390,13 +408,7 @@ async fn handle_exec(
                 send_msg(send, &msg, MAX_CHUNK).await.ok()?;
             }
         }
-        let status = child.wait().await.ok()?;
-        Some(
-            status
-                .code()
-                .or_else(|| status.signal().map(|s| 128 + s))
-                .unwrap_or(1),
-        )
+        Some(code_of(child.wait().await.ok()?))
     };
     let done = tokio::select! {
         _ = stopped => None,
@@ -441,31 +453,57 @@ async fn hang_up(pgid: Option<u32>, child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
-/// `koh connect`: a program on a pty of the client's size, with the client's `TERM`, leading a
-/// session of its own whose controlling terminal the pty is. What it draws is sent as it comes
-/// and what is typed is written to it, each as its own end takes it. It ends with the program,
-/// whose status is the last word; or with the stream, when the client left or the link went:
-/// then the program's group is hung up, as an exec's is. Nothing of it is kept.
-async fn handle_connect(
-    asked: Connect,
-    shell: &str,
-    send: &mut SendStream,
-    mut recv: RecvStream,
-) -> Result<()> {
-    if asked.term.len() > 64 || !asked.term.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(KohError::usage(
-            "a client's TERM is printable, and at most 64 bytes",
-        ));
+/// A program for a pty, as the server has checked it: the client's size and `TERM`, the
+/// program (with none asked, the server's shell as a login shell) and its folder.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Start {
+    pub size: ViewSize,
+    term: String,
+    argv: Vec<String>,
+    dir: PathBuf,
+    login: bool,
+}
+
+impl Start {
+    fn of(asked: Connect, shell: &str) -> Result<Self> {
+        if asked.term.len() > 64 || !asked.term.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(KohError::usage(
+                "a client's TERM is printable, and at most 64 bytes",
+            ));
+        }
+        let dir = resolve_cwd(asked.cwd.as_deref())?;
+        let login = asked.argv.is_empty();
+        let argv = if login {
+            vec![shell.to_string()]
+        } else {
+            asked.argv
+        };
+        check_cmd(&argv, &dir)?;
+        Ok(Self {
+            size: asked.size,
+            term: asked.term,
+            argv,
+            dir,
+            login,
+        })
     }
-    let dir = resolve_cwd(asked.cwd.as_deref())?;
-    let login = asked.argv.is_empty();
-    let argv = if login {
-        vec![shell.to_string()]
-    } else {
-        asked.argv
-    };
-    let (prog, args) = check_cmd(&argv, &dir)?;
-    let (master, slave) = fuxix::pty(asked.size.tty()).map_err(pty_error)?;
+}
+
+/// A program running on a pty: its end of the pty, read and written as it is ready, and the
+/// program's end, kept open to see what the program has not read of it.
+pub(crate) struct Pty {
+    pub child: tokio::process::Child,
+    pub master: std::fs::File,
+    pub slave: std::fs::File,
+    pub reads: pipe::Receiver,
+    pub writes: pipe::Sender,
+}
+
+/// Starts the program on a pty of its own, leading a session whose controlling terminal the
+/// pty is.
+pub(crate) fn spawn_pty(start: &Start) -> Result<Pty> {
+    let (prog, args) = check_cmd(&start.argv, &start.dir)?;
+    let (master, slave) = fuxix::pty(start.size.tty()).map_err(pty_error)?;
     // (The pty's end here is read and written as it is ready, as a pipe's is: tokio's two ends
     // of one take any descriptor that does not wait.)
     let reads = master
@@ -474,24 +512,24 @@ async fn handle_connect(
     let writes = master
         .try_clone()
         .and_then(pipe::Sender::from_file_unchecked);
-    let (mut reads, mut writes) = (reads.map_err(pty_error)?, writes.map_err(pty_error)?);
+    let (reads, writes) = (reads.map_err(pty_error)?, writes.map_err(pty_error)?);
     let end = || slave.try_clone().map(Stdio::from).map_err(pty_error);
     let mut program = std::process::Command::new(prog);
     program
         .args(args)
-        .current_dir(&dir)
+        .current_dir(&start.dir)
         .stdin(end()?)
         .stdout(end()?)
         .stderr(end()?);
-    if login {
+    if start.login {
         let name = Path::new(prog).file_name().unwrap_or_default();
         program.arg0(format!("-{}", name.to_string_lossy()));
     }
-    if !asked.term.is_empty() {
-        program.env("TERM", &asked.term);
+    if !start.term.is_empty() {
+        program.env("TERM", &start.term);
     }
     fuxix::new_session(&mut program, true);
-    let mut child = tokio::process::Command::from(program)
+    let child = tokio::process::Command::from(program)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| {
@@ -502,6 +540,36 @@ async fn handle_connect(
             };
             KohError::new(code, format!("spawn: {e}"))
         })?;
+    Ok(Pty {
+        child,
+        master,
+        slave,
+        reads,
+        writes,
+    })
+}
+
+/// An exit status as a code: 128 + N for signal N.
+pub(crate) fn code_of(status: std::process::ExitStatus) -> i32 {
+    status
+        .code()
+        .or_else(|| status.signal().map(|s| 128 + s))
+        .unwrap_or(1)
+}
+
+/// `koh connect` with no session: a program on a pty of the client's size, with the client's
+/// `TERM`. What it draws is sent as it comes and what is typed is written to it, each as its
+/// own end takes it. It ends with the program, whose status is the last word; or with the
+/// stream, when the client left or the link went: then the program's group is hung up, as an
+/// exec's is. Nothing of it is kept.
+async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStream) -> Result<()> {
+    let Pty {
+        mut child,
+        master,
+        slave,
+        mut reads,
+        mut writes,
+    } = spawn_pty(&start)?;
     let pgid = child.id();
     send_msg(send, &Reply::Ok, MAX_CTRL).await?;
     // (The program's end of the pty is kept open here too, to see what it has not read of it.
@@ -566,11 +634,7 @@ async fn handle_connect(
         hang_up(pgid, &mut child).await;
         return Ok(());
     };
-    let code = status
-        .code()
-        .or_else(|| status.signal().map(|s| 128 + s))
-        .unwrap_or(1);
-    send_msg(send, &ViewOutput::Exit(code), VIEW_FRAME).await
+    send_msg(send, &ViewOutput::Exit(code_of(status)), VIEW_FRAME).await
 }
 
 fn pty_error(e: std::io::Error) -> KohError {

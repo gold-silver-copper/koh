@@ -1227,12 +1227,13 @@ async fn sessions_are_capped_and_the_oldest_ended_one_makes_room() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_attach_ends_with_its_stream_and_its_viewer_before_its_seat() {
+async fn an_attach_whose_stream_is_stopped_gives_up_its_seat() {
     let host = Host::start("ends", &[]);
     let client = host.client().await;
     // A client that stops reading its stream and keeps its connection, under a program that
     // draws nothing more and with more typed than the program reads: the server waits on
-    // neither end for it. The attach ends, and its viewer goes.
+    // neither end for it, and its seat is given up. (That its viewer has gone first is in the
+    // code, `done_rx` before the seat: no test sees a thread.)
     let deaf = sh("stty -echo; echo READY; exec sleep 300");
     let (mut send, mut from, attached) = attach(&client, asks(None, &deaf)).await.unwrap();
     until("the program is ready", || {

@@ -169,14 +169,24 @@ impl Client {
 
     pub async fn request(&self, req: &Request) -> Result<(SendStream, RecvStream)> {
         let bytes = encode(req, MAX_CTRL).map_err(|e| KohError::usage(e.message))?;
-        let (mut send, mut recv) = open_authed_stream(&self.conn, &self.secret).await?;
-        send_frame(&mut send, &bytes)
+        let (send, mut recv) = open_authed_stream(&self.conn, &self.secret).await?;
+        // (A request let go of before its answer is reset: an exec's command takes no end of input.)
+        let mut sending = Unfinished(Some(send));
+        let send = sending
+            .0
+            .as_mut()
+            .ok_or_else(|| KohError::failed("no stream"))?;
+        send_frame(send, &bytes)
             .await
             .map_err(|e| close_error(&self.conn).unwrap_or(e))?;
         let reply: Reply = recv_msg(&mut recv, MAX_CTRL)
             .await
             .map_err(|e| map_conn_err(&self.conn, e.message))?;
         reply.into_result()?;
+        let send = sending
+            .0
+            .take()
+            .ok_or_else(|| KohError::failed("no stream"))?;
         Ok((send, recv))
     }
 

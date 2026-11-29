@@ -12,7 +12,7 @@ use std::time::Duration;
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::Instant as Timer;
 
 use crate::keys::{Role, load_or_create_key, resolve_server};
@@ -409,7 +409,8 @@ impl Client {
                 loop {
                     tokio::select! {
                         answer = &mut attaching => break answer,
-                        typed = console.typed.recv() => match typed.map(|typed| keys.take(&typed, false, !console.ever)) {
+                        // (Until a program first runs, Ctrl-C ends koh too.)
+                        typed = console.typed.recv() => match typed.map(|typed| keys.take(&typed, false, asks.create)) {
                             Some(None) => {}
                             Some(Some(code)) => return Ok(code),
                             None => return Ok(0),
@@ -471,10 +472,9 @@ struct Console {
     /// What is written, a piece at a time; and the thread that writes it, until this is closed.
     out: Option<mpsc::Sender<Vec<u8>>>,
     writer: Option<std::thread::JoinHandle<()>>,
-    /// Whether the program has drawn since the terminal was last put back; whether one ever
-    /// has; and whether the terminal has said that there is no link.
+    /// Whether the program has drawn since the terminal was last put back, and whether the
+    /// terminal has said that there is no link.
     drawn: bool,
-    ever: bool,
     said: bool,
     /// Whether a program pushed the keyboard's flags (kitty's protocol): they are taken back
     /// with the rest then, and else not, for they would be the user's shell's.
@@ -531,7 +531,6 @@ impl Console {
             out: Some(out),
             writer: Some(writer),
             drawn: false,
-            ever: false,
             said: false,
             flags: false,
         })
@@ -599,18 +598,14 @@ impl Console {
             typed,
             out,
             drawn,
-            ever,
             flags,
             ..
         } = self;
-        let first = !*ever;
-        // (The program's first bytes: what is typed before them is read for koh's keys alone.)
-        let ready = Notify::new();
         let draws = async {
             loop {
                 match recv_msg::<ViewOutput>(recv, VIEW_FRAME).await {
                     Ok(ViewOutput::Bytes(bytes)) => {
-                        (*drawn, *ever) = (true, true);
+                        *drawn = true;
                         *flags |= pushes_flags(&bytes);
                         let written = match out {
                             Some(out) => out.send(bytes).await.is_ok(),
@@ -619,7 +614,6 @@ impl Console {
                         if !written {
                             return Ok(Some(0));
                         }
-                        ready.notify_one();
                     }
                     Ok(ViewOutput::Exit(code)) => return Ok(Some(code)),
                     Err(e) if e.code == Exit::UNREACHABLE => return Ok(None),
@@ -628,17 +622,6 @@ impl Console {
             }
         };
         let types = async {
-            loop {
-                tokio::select! {
-                    biased;
-                    () = ready.notified() => break,
-                    more = typed.recv() => match more.map(|more| keys.take(&more, false, first)) {
-                        Some(None) => {}
-                        Some(code) => return Ok(code),
-                        None => return Ok(Some(0)),
-                    }
-                }
-            }
             let mut looks = tokio::time::interval(Duration::from_millis(100));
             let mut has = size;
             loop {
@@ -707,7 +690,7 @@ fn size(tty: &File) -> ViewSize {
 ///
 /// koh has one key, as ssh has: `Ctrl-] .` leaves, with a link or without one. `Ctrl-] Ctrl-]`
 /// is one Ctrl-] typed, and any other key after Ctrl-] is typed after it. What a terminal marks
-/// as pasted is text, and no key. Before any screen was drawn Ctrl-C ends koh too. Nothing else
+/// as pasted is text, and no key. Before a program first runs Ctrl-C ends koh too. Nothing else
 /// is looked for in what is typed: every other byte is the program's, as it came.
 #[derive(Default)]
 struct Keys {
@@ -733,7 +716,7 @@ struct Keys {
 
 impl Keys {
     /// Takes what was read of the terminal, for the program; and says with what code koh ends,
-    /// if a key of its own ends it: `Ctrl-] .` (0), or Ctrl-C while no screen was ever drawn
+    /// if a key of its own ends it: `Ctrl-] .` (0), or Ctrl-C while no program has run yet
     /// (`first`: 130). With `whole` no more is coming for now.
     fn take(&mut self, typed: &[u8], whole: bool, first: bool) -> Option<i32> {
         const END: &[u8] = b"\x1b[201~";
@@ -990,7 +973,7 @@ mod tests {
             typed(&mut Keys::default(), &[&all], false),
             (all.clone(), None)
         );
-        // Ctrl-C ends koh while no screen was ever drawn, and is a key after that.
+        // Ctrl-C ends koh while no program has run, and is a key after that.
         assert_eq!(
             typed(&mut Keys::default(), &[b"a\x03"], true),
             (b"a".to_vec(), Some(130))

@@ -805,6 +805,17 @@ fn koh_connect_in_a_terminal_has_its_keys_and_ends_when_the_program_does() {
 }
 
 #[test]
+fn a_program_that_draws_nothing_until_it_is_typed_to_is_typed_to() {
+    // (As cat, but what it gives back is no echo: the terminal here echoes until koh has it raw.)
+    let host = Host::start("cat", &[]);
+    let mut tty = host.attach(&sh("exec tr x y"));
+    tty.types(b"xxx\n");
+    tty.until("it gives back what it was typed", |tty| tty.drew(0, b"yyy"));
+    tty.types(b"\x1d.");
+    assert_eq!(tty.ends(), Some(0));
+}
+
+#[test]
 fn koh_connect_runs_its_program_again_when_the_link_comes_back() {
     let mut host = Host::start("again", &[]);
     // No program is the server's shell, as a login shell.

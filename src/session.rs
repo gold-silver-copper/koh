@@ -31,8 +31,8 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 use crate::proto::{
-    MAX_CTRL, Reply, SessionInfo, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, decode, encode,
-    send_msg,
+    Connect, MAX_CTRL, Reply, SessionInfo, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, decode,
+    encode, send_msg,
 };
 use crate::server::{Pty, Start, code_of, spawn_pty};
 use crate::{Exit, KohError, Result, is_safe_name};
@@ -114,15 +114,15 @@ async fn get<T: DeserializeOwned>(from: &mut (impl AsyncRead + Unpin), max: usiz
     decode(&body, max)
 }
 
-/// The session `name` asked `hello`, once it said yes. With `start` and no session of that
-/// name living, it is started first, with `hello` the program.
-async fn open(name: &str, hello: Hello, start: Option<Start>) -> Result<UnixStream> {
+/// The session `name` asked `hello`, once it said yes. With `launch` (what a client asked to
+/// run, and the server's shell) and no session of that name living, it is started first.
+async fn open(name: &str, hello: Hello, launch: Option<(Connect, &str)>) -> Result<UnixStream> {
     let path = socket(name)?;
-    let (mut sock, hello) = match (UnixStream::connect(&path).await, start) {
+    let (mut sock, hello) = match (UnixStream::connect(&path).await, launch) {
         (Ok(sock), _) => (sock, hello),
-        (Err(_), Some(start)) => match begin(name, &path)? {
-            (sock, true) => (sock, Hello::Start(start)),
-            (sock, false) => (sock, hello),
+        (Err(_), Some(launch)) => match begin(name, &path, launch)? {
+            (sock, Some(start)) => (sock, Hello::Start(start)),
+            (sock, None) => (sock, hello),
         },
         (Err(_), None) => {
             let none = format!("no session {name:?}");
@@ -134,27 +134,32 @@ async fn open(name: &str, hello: Hello, start: Option<Start>) -> Result<UnixStre
     Ok(sock)
 }
 
-/// The session at `path`, connected to: one that another started meanwhile (`false`), or one
-/// started here (`true`). That is `koh hold NAME` on a socket bound here, connected to before
-/// the session runs, so that its first connection is this one.
+/// The session at `path`, connected to: one that another started meanwhile, or one started
+/// here, with the program it is to run (checked only then). That is `koh hold NAME` on a socket
+/// bound here, connected to before the session runs, so that its first connection is this one.
 ///
 /// One at a time does this, of all of the user's sessions: what one finds at `path` is no
 /// other's that is half begun. A socket goes only here, if nobody listens on it (a session's
 /// that was killed), and in its own session as it ends.
-fn begin(name: &str, path: &Path) -> Result<(UnixStream, bool)> {
+fn begin(
+    name: &str,
+    path: &Path,
+    (asked, shell): (Connect, &str),
+) -> Result<(UnixStream, Option<Start>)> {
     let dir = path.parent().unwrap_or(path);
     let lock = fuxix::open(dir, false).and_then(|dir| dir.lock().map(|()| dir));
     let _lock = lock.map_err(|e| failed(dir, e))?;
     let connected = std::os::unix::net::UnixStream::connect(path);
     let began = match connected {
-        Ok(sock) => Ok((sock, false)),
+        Ok(sock) => Ok((sock, None)),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            let start = Start::of(asked, shell)?;
             let _ = fs::remove_file(path);
             let started = spawn_hold(name, path);
             if started.is_err() {
                 let _ = fs::remove_file(path);
             }
-            started.map(|sock| (sock, true))
+            started.map(|sock| (sock, Some(start)))
         }
         Err(e) => Err(failed(path, e)),
     };
@@ -185,12 +190,18 @@ fn spawn_hold(name: &str, path: &Path) -> Result<std::os::unix::net::UnixStream>
 /// is (its messages are the client's).
 pub(crate) async fn connect(
     name: &str,
-    start: Start,
-    create: bool,
+    asked: Connect,
+    shell: &str,
     send: &mut SendStream,
     mut recv: RecvStream,
 ) -> Result<()> {
-    let sock = open(name, Hello::Attach(start.size), create.then_some(start)).await?;
+    let size = asked.size;
+    let sock = open(
+        name,
+        Hello::Attach(size),
+        asked.create.then_some((asked, shell)),
+    )
+    .await?;
     send_msg(send, &Reply::Ok, MAX_CTRL).await?;
     let (mut from, mut to) = sock.into_split();
     // (The client's end of what it typed is the session's: it ends this client there, and the

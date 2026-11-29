@@ -318,11 +318,7 @@ async fn dispatch(
             handle_exec(&argv, &dir, send, recv).await
         }
         Request::Connect(asked) => match asked.session.clone() {
-            Some(name) => {
-                let create = asked.create;
-                let start = Start::of(asked, &state.shell)?;
-                session::connect(&name, start, create, send, recv).await
-            }
+            Some(name) => session::connect(&name, asked, &state.shell, send, recv).await,
             None => handle_connect(Start::of(asked, &state.shell)?, send, recv).await,
         },
         Request::Sessions => {
@@ -465,7 +461,7 @@ pub(crate) struct Start {
 }
 
 impl Start {
-    fn of(asked: Connect, shell: &str) -> Result<Self> {
+    pub(crate) fn of(asked: Connect, shell: &str) -> Result<Self> {
         if asked.term.len() > 64 || !asked.term.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(KohError::usage(
                 "a client's TERM is printable, and at most 64 bytes",

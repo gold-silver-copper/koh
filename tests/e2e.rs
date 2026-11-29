@@ -876,22 +876,28 @@ fn shell_of(tty: &mut InTerminal, file: &Path) -> (KillPid, String) {
 #[test]
 fn a_session_outlives_its_client_and_koh_serve_and_ends_with_its_program() {
     let mut host = Host::start("sess", &[]);
-    let mut first = host.session("work");
+    let start = host.tmp.0.join("start");
+    fs::create_dir(&start).unwrap();
+    let in_start = ["-C", start.to_str().unwrap()];
+    let mut first = host.session_with("work", &in_start);
     let (mut shell, pid) = shell_of(&mut first, &host.tmp.0.join("shell.pid"));
     first.types(b"echo first-''drawn\n");
     first.until("the shell runs", |tty| tty.drew(0, b"first-drawn"));
     // Its client killed, the session lives on: a new client is shown its screen as it is, and
     // types into the same shell.
     drop(first);
-    let mut tty = host.session("work");
+    let mut tty = host.session_with("work", &in_start);
     tty.until("the screen is redrawn", |tty| tty.drew(0, b"first-drawn"));
     let same = format!("same-{pid}");
     tty.types(b"echo same-$$\n");
     tty.until("the same shell", |tty| tty.drew(0, same.as_bytes()));
     // `koh serve` restarted: the client attaches again by itself, and is redrawn.
+    // The folder it was started in is gone by then: it is the session's no more, and the
+    // client that asked for it is attached all the same.
     let drawn = tty.drawn.len();
     host.stop_by("-TERM");
     tty.until("link down", |tty| tty.drew(drawn, b"no link"));
+    fs::remove_dir(&start).unwrap();
     host.serve();
     tty.until("redrawn after the restart", |tty| {
         tty.drew(drawn, same.as_bytes())

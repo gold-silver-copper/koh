@@ -745,7 +745,7 @@ dependencies = [
 [[package]]
 name = "fux"
 version = "0.45.2"
-source = "git+https://github.com/gold-silver-copper/fux?branch=fix%2Fclose-and-trust#c79ad28bd6a3ad7a7895a947b6f29c910fd5cbe8"
+source = "git+https://github.com/gold-silver-copper/fux?branch=fix%2Fclose-and-trust#c648fe4fd7e339e0c2ef43ad0b4371d976ee8f36"
 dependencies = [
  "fux-vt",
  "fuxix",
@@ -754,12 +754,12 @@ dependencies = [
 [[package]]
 name = "fux-vt"
 version = "0.20.1"
-source = "git+https://github.com/gold-silver-copper/fux?branch=fix%2Fclose-and-trust#c79ad28bd6a3ad7a7895a947b6f29c910fd5cbe8"
+source = "git+https://github.com/gold-silver-copper/fux?branch=fix%2Fclose-and-trust#c648fe4fd7e339e0c2ef43ad0b4371d976ee8f36"
 
 [[package]]
 name = "fuxix"
 version = "0.13.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=fix%2Fclose-and-trust#c79ad28bd6a3ad7a7895a947b6f29c910fd5cbe8"
+source = "git+https://github.com/gold-silver-copper/fux?branch=fix%2Fclose-and-trust#c648fe4fd7e339e0c2ef43ad0b4371d976ee8f36"
 
 [[package]]
 name = "generator"

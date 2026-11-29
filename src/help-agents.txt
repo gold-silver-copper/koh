@@ -79,7 +79,8 @@ asked() {
 }
 
 await() { # until a command has ended since this was asked (its exit code is this one's), or the session has; 124 after SECONDS
-  # (Of a session that ends as this is asked there may be no reading: then no `end` is waited for.)
+  # (Of a session that ends as this is asked there may be no reading: then no `end` is waited for. One
+  # whose marks are not read as of one moment in 50 tries is given up, with 1 and a line on stderr.)
   tries=0; until asked=$(asked "$1") || ! alive "$1"; do
     tries=$((tries + 1)); [ $tries -lt 50 ] || { echo "the session's marks were not read as of one moment" >&2; exit 1; }
     sleep 0.02

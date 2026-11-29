@@ -81,31 +81,38 @@ pub(crate) fn ended(dir: &Path, run: Run) -> Option<std::result::Result<String, 
     (!(alive && matches!(state.as_str(), "running" | "hungup"))).then_some(Ok(state))
 }
 
-/// Creates and canonicalizes `STATE/fux/<name>` with mode `0700`, refusing a `STATE`
-/// (such as `/tmp/koh-UID` when `XDG_RUNTIME_DIR` is unset) that is another user's, or
-/// writable by group or others. (A link is followed: what it leads to is what is checked.)
+/// Creates and canonicalizes `STATE/fux/<name>` with mode `0700`, refusing a `STATE`, `fux`
+/// or workspace folder (such as `/tmp/koh-UID` when `XDG_RUNTIME_DIR` is unset) that is another
+/// user's, or writable by group or others. (A link is followed: what it leads to is what is
+/// checked, and so is the folder that holds the workspace it leads to, fux's session.)
 pub(crate) fn workspace_dir(state: &Path, name: &str) -> Result<PathBuf> {
     let fux_dir = state.join("fux");
     let dir = fux_dir.join(name);
     let mine = fuxix::uid();
+    let failed = |d: &Path, e: std::io::Error| KohError::failed(format!("{}: {e}", d.display()));
+    let private = |d: &Path| {
+        let meta = fs::metadata(d).map_err(|e| failed(d, e))?;
+        if !meta.is_dir() || meta.uid() != mine || meta.permissions().mode() & 0o022 != 0 {
+            return Err(KohError::refused(format!(
+                "{} must be a folder of uid {mine}'s that group and others cannot write to",
+                d.display()
+            )));
+        }
+        Ok(())
+    };
     for d in [state, &fux_dir, &dir] {
         if fs::metadata(d).is_err() {
             DirBuilder::new()
                 .mode(0o700)
                 .recursive(true)
                 .create(d)
-                .map_err(|e| KohError::failed(format!("{}: {e}", d.display())))?;
+                .map_err(|e| failed(d, e))?;
         }
-        let meta =
-            fs::metadata(d).map_err(|e| KohError::failed(format!("{}: {e}", d.display())))?;
-        if !meta.is_dir() || meta.uid() != mine || meta.permissions().mode() & 0o022 != 0 {
-            return Err(KohError::refused(format!(
-                "{} must be a private directory (0700) owned by uid {mine}",
-                d.display()
-            )));
-        }
+        private(d)?;
     }
-    fs::canonicalize(&dir).map_err(|e| KohError::failed(format!("{}: {e}", dir.display())))
+    let dir = fs::canonicalize(&dir).map_err(|e| failed(&dir, e))?;
+    dir.parent().map_or(Ok(()), private)?;
+    Ok(dir)
 }
 
 /// Looks up a valid pane-named folder and its `run` under `root`.
@@ -916,6 +923,16 @@ mod tests {
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
         assert_eq!(
             workspace_dir(&shared, "koh-sessions").unwrap_err().code,
+            Exit::REFUSED
+        );
+        // A workspace that leads into a folder others write to is in a session of theirs too.
+        let inside = shared.join("ws");
+        fs::create_dir_all(&inside).unwrap();
+        fs::set_permissions(&inside, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir(real.join("fux/koh-sessions")).unwrap();
+        std::os::unix::fs::symlink(&inside, real.join("fux/koh-sessions")).unwrap();
+        assert_eq!(
+            workspace_dir(&real, "koh-sessions").unwrap_err().code,
             Exit::REFUSED
         );
         let _ = fs::remove_dir_all(tmp);

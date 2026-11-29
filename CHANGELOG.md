@@ -23,14 +23,16 @@ The protocol is 0.19.0's (`koh/21`): clients and servers of 0.19.0 to 0.19.4 wor
 
 - `koh exec` and `koh rsh`: a `stdin` that is cut off (the link reset mid-transfer, or the client
   stopped by a signal, by its output closing, or before the server answered) is no longer taken
-  for the end of the input. The client resets the stream instead of finishing it, and `koh serve`
-  holds the command's `stdin` open until it has hung the command up.
+  for the end of the input: `koh serve` holds the command's `stdin` open until it has hung the
+  command up. (The client also resets, not finishes, a stream it did not finish; a local `stdin`
+  that cannot be read, such as a folder, is such a cut, and its command is hung up.)
 - `koh output --last`, `koh wait --session` and the script in `koh help-agents` keep the blank
   lines at the end of a command's output up to its `end` mark, also before the next prompt is
-  drawn; the script's `wait` gives up after a second of not reading the marks as of one moment.
+  drawn; the script's `wait` gives up, with 1 and a line on stderr, after 50 tries that do not
+  read the marks as of one moment.
 - `koh serve` refuses a state directory (such as `$TMPDIR/koh-UID` when `XDG_RUNTIME_DIR` is
   unset), `fux` folder or workspace folder that is another user's or writable by group or others
-  (a link is followed, and what it leads to is checked).
+  (a link is followed, and what it leads to is checked, with the folder that holds it).
 
 ### Changed
 
@@ -41,7 +43,9 @@ The protocol is 0.19.0's (`koh/21`): clients and servers of 0.19.0 to 0.19.4 wor
 ### Removed
 
 - `koh::atomic_write` and the duplicated peer-list and connection code of the CLI (`koh servers`
-  and `koh clients` share it; their lists are written with `fux::replace`).
+  and `koh clients` share it; their lists are written with `fux::replace`, so they are 0600).
+  In the library, `ServerEntry` and `ClientEntry` are one `PeerEntry`, and `save_servers` and
+  `save_clients` are one `save_peers`.
 
 ## [0.19.3] — 2026-11-28
 

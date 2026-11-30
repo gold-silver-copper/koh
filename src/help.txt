@@ -1,13 +1,16 @@
 koh — peer-to-peer remote shell and mosh-like sessions over iroh QUIC.
 
-SERVER is a saved name (`koh servers add NAME ID [--direct IP:PORT | --relay-url URL]`) or an
-endpoint id. Only `connect` needs a terminal. `koh help-agents` is this and recipes for scripts.
+SERVER is a name in the client's `servers` file (below) or an endpoint id. Only `connect`
+needs a terminal. `koh help-agents` is this and recipes for scripts.
 
 Keys & peers:
   koh id [client|server]                         print the client id the server should allow (or server)
   koh key reset [client|server] --yes            delete key; next use generates a new id
-  koh servers [add NAME ID [--direct IP:PORT | --relay-url URL] | rm NAME | rename OLD NEW]
-  koh clients [add NAME ID | rm NAME | rename OLD NEW]  (lines with an extra field after ID are ignored)
+  ~/.config/koh/servers   the client's names of servers, a line each: NAME ID [direct=IP:PORT|relay=URL]
+  ~/.config/koh/clients   the ids a server allows, a line each: NAME ID (any other line allows none)
+            Edit them by hand: echo "box ID" >> ~/.config/koh/servers, with the ID that
+            `koh id server` prints on the server. The folder is $KOH_CONFIG_DIR, else $XDG_CONFIG_HOME/koh,
+            else ~/.config/koh; with --key-file, the key's. `koh id` makes it (mode 700).
   koh serve [--direct BIND] [--allow ID]... [--shell PROG] [--no-relay]
             [--max-connections N]   (1 to 65535, 64; past them a client exits 75)
 
@@ -21,9 +24,9 @@ A terminal (a PTY on the server):
             size and TERM. Leave with Ctrl-] . (Ctrl-] twice types one): koh's one key. Every
             other key is the program's. Ends with the program: its status, 128+N if signal N
             ended it. While there is no link koh says so and dials again: what is typed
-            meanwhile is held (64 KiB), and Ctrl-] . leaves then too.
+            meanwhile is held (64 KiB) for a session, and Ctrl-] . leaves then too.
             With no --session, leaving hangs the program's group up, and after a lost link
-            PROG is run again. With --session NAME, the session NAME (started with PROG if
+            PROG is run again (what was typed meanwhile is dropped, not typed into it). With --session NAME, the session NAME (started with PROG if
             none lives) is attached to and drawn as it is; it lives on when koh leaves, the
             link goes or `koh serve` restarts, until its program ends. Two terminals may
             show one session.

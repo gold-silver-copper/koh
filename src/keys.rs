@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use iroh::{EndpointId, RelayUrl, SecretKey};
 
-use crate::{Exit, KohError, Result, is_safe_name};
+use crate::{Exit, KohError, Result};
 
 const KEY_LEN: usize = 32;
 
@@ -281,25 +281,6 @@ pub fn load_clients(
     Ok(out)
 }
 
-pub fn save_peers(key_file: Option<&Path>, file: &str, entries: &[PeerEntry]) -> Result<()> {
-    let dir = config_dir(key_file)?;
-    ensure_private_dir(&dir)?;
-    let mut text = String::new();
-    for e in entries {
-        text.push_str(&e.name);
-        text.push(' ');
-        text.push_str(&e.id.to_string());
-        match &e.route {
-            Some(Route::Direct(addr)) => text.push_str(&format!(" direct={addr}")),
-            Some(Route::Relay(url)) => text.push_str(&format!(" relay={url}")),
-            None => {}
-        }
-        text.push('\n');
-    }
-    fux::replace(dir.join(file), text.as_bytes())
-        .map_err(|e| KohError::failed(format!("write {file}: {e}")))
-}
-
 /// Resolves a server target (`<saved-name>` or raw `<endpoint-id>`) and merges CLI route overrides.
 pub fn resolve_server(
     target: &str,
@@ -318,12 +299,4 @@ pub fn resolve_server(
         .or(relay.map(Route::Relay))
         .or(saved_route);
     Ok((id, route))
-}
-
-pub fn validate_peer_name(name: &str) -> Result<()> {
-    if is_safe_name(name) && name.len() <= 32 {
-        Ok(())
-    } else {
-        Err(KohError::usage(format!("invalid name {name:?}")))
-    }
 }

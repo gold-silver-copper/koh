@@ -1,6 +1,8 @@
 
 Recipes for scripts and agents (no terminal needed but for connect):
 
+  echo "box ID direct=IP:PORT" >> ~/.config/koh/servers  name a server (ID: its `koh id server`)
+
   koh exec SERVER --sh 'nohup make >build.log 2>&1 &'  a job that outlives its client
   koh exec SERVER -- tail -n 20 build.log              what it wrote
   koh connect SERVER --session work                    a shell that lives on; run again to attach

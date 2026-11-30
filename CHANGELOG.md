@@ -15,6 +15,20 @@ binary, its tests and the fuzz targets share code, and any release may change it
 
 ## [Unreleased]
 
+### Changed
+
+- `koh connect` with no `--session`: what is typed while there is no link is dropped when the
+  program is run anew on reconnect, not typed into the fresh run. With `--session NAME` (the same
+  program attached to again) it is still typed when the link is back.
+
+### Removed
+
+- `koh servers` and `koh clients` (list, `add`, `rm`, `rename`). The files stay as they were:
+  edit `~/.config/koh/servers` (`NAME ID [direct=IP:PORT | relay=URL]` a line) and
+  `~/.config/koh/clients` (`NAME ID` a line) by hand, e.g.
+  `echo "box ID direct=IP:PORT" >> ~/.config/koh/servers`, with the ID that `koh id server` prints
+  on the server.
+
 ## [0.20.0] — 2026-11-29
 
 The protocol is new (`koh/23`): clients and servers before this do not work with it.

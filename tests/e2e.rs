@@ -303,18 +303,12 @@ impl InTerminal {
 }
 
 #[test]
-fn cli_keys_peer_lists_and_usage_errors() {
+fn cli_keys_and_usage_errors() {
     let tmp = TempDir::new("cli");
     let (code, id, _) = koh(&tmp.0, &["id"]);
     assert_eq!((code, id.len()), (Some(0), 64));
-    let add = ["servers", "add", "box", &id, "--direct", "127.0.0.1:4433"];
-    assert_eq!(koh(&tmp.0, &add).0, Some(0));
-    // A word more than `rm NAME` is a usage error, and nothing is removed.
-    assert_eq!(koh(&tmp.0, &["servers", "rm", "box", "extra"]).0, Some(2));
-    assert!(koh(&tmp.0, &["servers"]).1.contains("box "));
-    assert_eq!(koh(&tmp.0, &["servers", "rm", "box"]).0, Some(0));
-    assert!(!koh(&tmp.0, &["servers"]).1.contains("box "));
-    // So is a cap of `koh serve` out of its range, and an argument that is no UTF-8.
+    // A cap of `koh serve` out of its range is a usage error, and so is an argument that is
+    // no UTF-8.
     let caps = [
         ("--max-connections", "18446744073709551615"),
         ("--max-connections", "65536"),
@@ -853,26 +847,35 @@ fn koh_connect_runs_its_program_again_when_the_link_comes_back() {
     let mut tty = host.attach(&[]);
     tty.types(b"echo \"up$0\"\n");
     tty.until("the login shell runs", |tty| tty.drew(0, b"up-sh"));
+    let mut named = host.session("again");
+    let (_shell, _) = shell_of(&mut named, &host.tmp.0.join("again.pid"));
     // Stopped as Ctrl-C does, and as a service is told to end (`systemctl restart`): its
     // clients hear of it at once, and not after the eight seconds of silence that end a link
-    // that died. What is typed meanwhile is held, and typed into the run that comes next.
+    // that died. What is typed meanwhile is held: typed into the session, which lives on, and
+    // dropped for a program that is run anew, which it was not typed to.
     for how in ["-INT", "-TERM"] {
-        let drawn = tty.drawn.len();
+        let drawn = [tty.drawn.len(), named.drawn.len()];
         host.stop_by(how);
         let told = Instant::now();
-        tty.until("link down", |tty| tty.drew(drawn, b"no link"));
-        assert!(
-            told.elapsed() < Duration::from_secs(5),
-            "{how}: {:?}",
-            told.elapsed()
-        );
-        tty.types(format!("echo back-''{how}\n").as_bytes());
+        for (t, drawn) in [&mut tty, &mut named].into_iter().zip(drawn) {
+            t.until("link down", |t| t.drew(drawn, b"no link"));
+            t.types(format!("echo back-''{how}\n").as_bytes());
+        }
+        assert!(told.elapsed() < Duration::from_secs(5), "{how}");
         host.serve();
-        let back = format!("back-{how}");
-        tty.until("held input after reconnect", |tty| {
-            tty.drew(drawn, back.as_bytes())
+        let (back, again) = (format!("back-{how}"), format!("again-{how}"));
+        named.until("held input after reconnect", |t| {
+            t.drew(drawn[1], back.as_bytes())
         });
+        tty.until("a new shell's prompt", |t| t.drew(drawn[0], b"$ "));
+        tty.types(format!("echo again-''{how}\n").as_bytes());
+        tty.until("the program runs anew", |t| {
+            t.drew(drawn[0], again.as_bytes())
+        });
+        assert!(!tty.drew(drawn[0], back.as_bytes()), "{how}");
     }
+    named.types(b"exit\n");
+    assert_eq!(named.ends(), Some(0));
     tty.types(b"exit 3\n");
     assert_eq!(tty.ends(), Some(3));
 }
@@ -1427,46 +1430,15 @@ fn clients_file_rejects_extra_fields_and_keeps_valid_lines() {
     ];
     let text: Vec<_> = rows.iter().map(|(l, _)| l.as_str()).collect();
     fs::write(&file, text.join("\n")).unwrap();
-    let cli = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_koh"));
-        let out = c
-            .arg("clients")
-            .arg("--key-file")
-            .arg(&key)
-            .args(args)
-            .output()
-            .unwrap();
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        (out.status.code(), text(&out.stdout), text(&out.stderr))
-    };
-    let (code, listed, said) = cli(&[]);
-    let names: Vec<_> = listed.lines().filter_map(|l| l.split(' ').next()).collect();
-    assert_eq!((code, names), (Some(0), ["full", "ws", "cr"].to_vec()));
+    let mut skipped = Vec::new();
+    let listed = koh::keys::load_clients(Some(&key), |n, _| skipped.push(n)).unwrap();
+    let names: Vec<_> = listed.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["full", "ws", "cr"]);
     let ignored = rows
         .iter()
         .enumerate()
         .filter(|(_, (l, w))| w.is_none() && !l.is_empty() && !l.starts_with('#'));
-    let ignored: Vec<_> = ignored
-        .map(|(i, (l, _))| format!("koh: clients:{}: ignored, not NAME ID: {l:?}", i + 1))
-        .collect();
-    assert_eq!(said.lines().collect::<Vec<_>>(), ignored);
-    // `rm` of an ignored name fails and leaves the file as it was; `add`, `rename` and `rm` of
-    // clients say what they ignore and write the clients alone.
-    let before = format!("old {k} cp=/srv\nother {k}\n");
-    fs::write(&file, &before).unwrap();
-    let (code, _, said) = cli(&["rm", "old"]);
-    assert!(
-        code != Some(0) && said.contains("clients:1: ignored") && said.contains("no client named")
-    );
-    assert_eq!(fs::read_to_string(&file).unwrap(), before);
-    assert!(
-        cli(&["add", "alice", &k.to_string()])
-            .2
-            .contains("clients:1: ignored")
-    );
-    assert_eq!(cli(&["rename", "alice", "bob"]).0, Some(0));
-    assert_eq!(cli(&["rm", "other"]).0, Some(0));
-    assert_eq!(fs::read_to_string(&file).unwrap(), format!("bob {k}\n"));
+    assert_eq!(skipped, ignored.map(|(i, _)| i + 1).collect::<Vec<_>>());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1546,10 +1518,9 @@ fn wait_child(child: &mut Child, secs: u64, what: &str) -> std::process::ExitSta
 }
 
 fn box_sh(host: &Host, script: &str) {
-    // (`box` is this host, on every call: adding a name again replaces it.)
-    let addr = host.addr();
-    let add = ["servers", "add", "box", &host.id, "--direct", &addr];
-    assert!(host.koh(&add).status().unwrap().success());
+    // (`box` is this host, named in the client's `servers` file.)
+    let servers = format!("# a comment\nbox {} direct={}\n", host.id, host.addr());
+    fs::write(host.tmp.0.join("cli_cfg/servers"), servers).unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_koh")).parent().unwrap();
     let mut paths = vec![bin.to_path_buf()];
     if let Some(old) = std::env::var_os("PATH") {

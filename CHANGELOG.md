@@ -24,10 +24,11 @@ binary, its tests and the fuzz targets share code, and any release may change it
 ### Removed
 
 - `koh servers` and `koh clients` (list, `add`, `rm`, `rename`). The files stay as they were:
-  edit `~/.config/koh/servers` (`NAME ID [direct=IP:PORT | relay=URL]` a line) and
-  `~/.config/koh/clients` (`NAME ID` a line) by hand, e.g.
-  `echo "box ID direct=IP:PORT" >> ~/.config/koh/servers`, with the ID that `koh id server` prints
-  on the server.
+  edit `servers` (`NAME ID [direct=IP:PORT | relay=URL]` a line) and `clients` (`NAME ID` a line)
+  in the config dir (`$KOH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/koh`, else `~/.config/koh`) by hand,
+  e.g. `echo "box ID direct=IP:PORT" >> "${KOH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/koh}/servers"`,
+  with the ID that `koh id server` prints on the server. The first line of a name wins: to change
+  one, edit its line, do not append a second.
 
 ## [0.20.0] — 2026-11-29
 

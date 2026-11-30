@@ -428,8 +428,14 @@ impl Client {
                 // (A session is started once: one that ended while there was no link is gone.
                 // A program of none is run anew, and what was typed for the last is not its.)
                 Ok(streams) => {
+                    // (Reads that wait are taken first: koh's key in them still leaves.)
                     if !asks.create && asks.session.is_none() {
-                        (keys.ready, keys.held) = (VecDeque::new(), 0);
+                        while let Ok(typed) = console.typed.try_recv() {
+                            if let Some(code) = keys.take(&typed, false, false) {
+                                return Ok(code);
+                            }
+                        }
+                        keys = Keys::default();
                     }
                     asks.create = false;
                     streams

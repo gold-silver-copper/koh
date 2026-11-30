@@ -8,8 +8,9 @@ screen.
 Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,150 non-test Rust lines in `src/*.rs`, down from ~22,000):
 
 - **Layer 1 — Transport & Auth:** iroh QUIC (`koh/23`) with TLS-bound Ed25519 client proofs,
-  using `~/.config/koh/{client.key,server.key,servers,clients}` (the two lists are yours to
-  edit; koh only reads them). An allowed key is the server's
+  using `client.key`, `server.key`, `servers` and `clients` in its config dir (`$KOH_CONFIG_DIR`,
+  else `$XDG_CONFIG_HOME/koh`, else `~/.config/koh`; the two lists are yours to edit; koh only
+  reads them). An allowed key is the server's
   user; any `clients` line that is not `NAME ID` grants no access and is ignored (a non-UTF-8
   `clients` file is rejected whole).
 - **Layer 2 — Raw Streams (no PTY):**
@@ -64,18 +65,22 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
 ## Quick start
 
 ```sh
-# Server: print its id (`koh id` also makes ~/.config/koh, mode 700, on a fresh install)
+# On each side, koh's config dir: $KOH_CONFIG_DIR, else $XDG_CONFIG_HOME/koh, else ~/.config/koh
+cfg="${KOH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/koh}"
+
+# Server: print its id (`koh id` also makes the config dir, mode 700, on a fresh install)
 koh id server
 
 # Client: print the client id the server should allow
 koh id
 
-# Server: allow the client (a line `NAME ID` in `clients`) and start serving
-echo "laptop <client-id>" >> ~/.config/koh/clients
+# Server: allow the client (a line `NAME ID` in `clients`) and start serving.
+# The first line of a name wins: to change one, edit its line, do not append a second.
+echo "laptop <client-id>" >> "$cfg/clients"
 koh serve
 
 # Client: name the server (a line `NAME ID [direct=IP:PORT | relay=URL]` in `servers`) and use it
-echo "box <server-id>" >> ~/.config/koh/servers
+echo "box <server-id>" >> "$cfg/servers"
 koh exec box -- uname -a
 tar -C src -cf - . | koh exec box --sh 'mkdir -p dst && tar -C dst -xf -'
 koh connect box                        # a shell, as ssh gives one

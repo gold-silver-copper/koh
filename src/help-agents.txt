@@ -1,7 +1,9 @@
 
 Recipes for scripts and agents (no terminal needed but for connect):
 
-  echo "box ID direct=IP:PORT" >> ~/.config/koh/servers  name a server (ID: its `koh id server`)
+  echo "box ID direct=IP:PORT" >> "${KOH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/koh}/servers"
+      name a server (ID: its `koh id server`; the first line of a name wins: edit a line, do
+      not append a second; the dir is $KOH_CONFIG_DIR, else $XDG_CONFIG_HOME/koh, else ~/.config/koh)
 
   koh exec SERVER --sh 'nohup make >build.log 2>&1 &'  a job that outlives its client
   koh exec SERVER -- tail -n 20 build.log              what it wrote

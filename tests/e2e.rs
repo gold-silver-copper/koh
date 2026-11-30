@@ -849,18 +849,27 @@ fn koh_connect_runs_its_program_again_when_the_link_comes_back() {
     tty.until("the login shell runs", |tty| tty.drew(0, b"up-sh"));
     let mut named = host.session("again");
     let (_shell, _) = shell_of(&mut named, &host.tmp.0.join("again.pid"));
+    // Each line typed, in hex: what a program run anew is sent of the keys typed while down.
+    let mut hex = host.attach(&sh(
+        "echo ready; while IFS= read -r l; do printf %s \"$l\" | od -An -tx1; done",
+    ));
+    hex.until("it runs", |t| t.drew(0, b"ready"));
     // Stopped as Ctrl-C does, and as a service is told to end (`systemctl restart`): its
     // clients hear of it at once, and not after the eight seconds of silence that end a link
     // that died. What is typed meanwhile is held: typed into the session, which lives on, and
     // dropped for a program that is run anew, which it was not typed to.
     for how in ["-INT", "-TERM"] {
-        let drawn = [tty.drawn.len(), named.drawn.len()];
+        let drawn = [tty.drawn.len(), named.drawn.len(), hex.drawn.len()];
         host.stop_by(how);
         let told = Instant::now();
-        for (t, drawn) in [&mut tty, &mut named].into_iter().zip(drawn) {
+        for (t, drawn) in [&mut tty, &mut named, &mut hex].into_iter().zip(drawn) {
             t.until("link down", |t| t.drew(drawn, b"no link"));
+        }
+        for t in [&mut tty, &mut named] {
             t.types(format!("echo back-''{how}\n").as_bytes());
         }
+        // An Escape that waits to be a key, or a Ctrl-] that waits for the next.
+        hex.types(if how == "-INT" { b"\x1b" } else { b"\x1d" });
         assert!(told.elapsed() < Duration::from_secs(5), "{how}");
         host.serve();
         let (back, again) = (format!("back-{how}"), format!("again-{how}"));
@@ -873,7 +882,16 @@ fn koh_connect_runs_its_program_again_when_the_link_comes_back() {
             t.drew(drawn[0], again.as_bytes())
         });
         assert!(!tty.drew(drawn[0], back.as_bytes()), "{how}");
+        hex.until("run anew", |t| t.drew(drawn[2], b"ready"));
+        hex.types(b"x\n");
+        hex.until("a key typed after", |t| t.drew(drawn[2], b" 78"));
+        assert!(
+            !hex.drew(drawn[2], b" 1b") && !hex.drew(drawn[2], b" 1d"),
+            "{how}"
+        );
     }
+    hex.types(b"\x04");
+    assert_eq!(hex.ends(), Some(0));
     named.types(b"exit\n");
     assert_eq!(named.ends(), Some(0));
     tty.types(b"exit 3\n");

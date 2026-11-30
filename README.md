@@ -8,7 +8,9 @@ screen.
 Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,150 non-test Rust lines in `src/*.rs`, down from ~22,000):
 
 - **Layer 1 — Transport & Auth:** iroh QUIC (`koh/23`) with TLS-bound Ed25519 client proofs,
-  using `~/.config/koh/{client.key,server.key,servers,clients}`. An allowed key is the server's
+  using `client.key`, `server.key`, `servers` and `clients` in its config dir (`$KOH_CONFIG_DIR`,
+  else `$XDG_CONFIG_HOME/koh`, else `~/.config/koh`; the two lists are yours to edit; koh only
+  reads them). An allowed key is the server's
   user; any `clients` line that is not `NAME ID` grants no access and is ignored (a non-UTF-8
   `clients` file is rejected whole).
 - **Layer 2 — Raw Streams (no PTY):**
@@ -38,11 +40,12 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
     terminal's own screen, which is put back the moment the link is lost (nothing of the
     program's stays on: not the mouse, not the alternate screen, not kitty keyboard flags it
     pushed). A link that is silent is known to be lost after eight seconds. What you typed
-    while there was no link (64 KiB at most) is typed when the link is back; what was on its
-    way when the link died may be lost.
+    while there was no link (64 KiB at most) is typed into the session when the link is back;
+    what was on its way when the link died may be lost.
   - **With no session** the run has no name and is kept nowhere: leaving, a closed terminal,
     SIGTERM or a lost link hangs the program's process group up, as `koh exec` does, and
-    after a reconnect **the command is run again**.
+    after a reconnect **the command is run again**. What you typed while there was no link is
+    dropped then, not typed into the new run.
   - **A session:** `koh connect SERVER --session NAME [-C DIR] [-- PROG…]` attaches to the
     session `NAME`, and starts it with `PROG` in `DIR` if none of that name lives (they are
     looked at only then). A session is a process of its
@@ -62,15 +65,23 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
 ## Quick start
 
 ```sh
+# On each side, koh's config dir: $KOH_CONFIG_DIR, else $XDG_CONFIG_HOME/koh, else ~/.config/koh
+cfg="${KOH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/koh}"
+
+# Server: print its id (`koh id` also makes the config dir, mode 700, on a fresh install)
+koh id server
+
 # Client: print the client id the server should allow
 koh id
 
-# Server: allow client and start serving
-koh clients add laptop <client-id>
+# Server: allow the client (a line `NAME ID` in `clients`) and start serving.
+# Every valid line allows its ID: to stop allowing a key, delete its line.
+echo "laptop <client-id>" >> "$cfg/clients"
 koh serve
 
-# Client: save server and use it
-koh servers add box <server-id>
+# Client: name the server (a line `NAME ID [direct=IP:PORT | relay=URL]` in `servers`) and use it
+# The first line of a name wins: to change one, edit its line, do not append a second.
+echo "box <server-id>" >> "$cfg/servers"
 koh exec box -- uname -a
 tar -C src -cf - . | koh exec box --sh 'mkdir -p dst && tar -C dst -xf -'
 koh connect box                        # a shell, as ssh gives one

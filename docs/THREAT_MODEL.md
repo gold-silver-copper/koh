@@ -69,12 +69,8 @@ session, list them (`koh sessions`) and read a screen (`koh output`): they are t
 - **Allowlist (`clients`).** Every line must be `NAME ID` (plus blank lines and `#` comments).
   Any other line (including an older `cp=…` or `exec=…` line) grants no access: its key is
   refused (exit 4) unless independently allowed by another valid line or by `koh serve --allow
-  ID`. `koh clients` names each skipped line on stderr with its line number; a successful `koh
-  clients add`, `rm`, or `rename` rewrites the file from accepted lines only (dropping skipped
-  lines, comments, and blank lines), while `rm` or `rename` of a name that appears only on a
-  skipped line fails (`no client named`) and leaves the file unchanged. A `clients` file that is
-  not UTF-8 is refused whole: no key from it is allowed, and `koh clients` fails without naming
-  a line. For every id not given by `--allow` (which holds for the life of that `koh serve`
+  ID`. koh never writes the file: its owner edits it. A `clients` file that is not UTF-8 is
+  refused whole: no key from it is allowed. For every id not given by `--allow` (which holds for the life of that `koh serve`
   regardless of the file), `clients` is read anew on each request, so removing its last valid
   line takes effect on its next request: what it already started goes on, while a
   refused request closes its connection, hanging up any command still streaming on that same

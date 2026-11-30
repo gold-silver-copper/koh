@@ -2,15 +2,11 @@
 #![forbid(unsafe_code)]
 
 use std::io::Write as _;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use koh::client::{Client, ConnectOptions, DialOptions};
-use koh::keys::{
-    PeerEntry, Role, Route, load_clients, load_or_create_key, load_servers, parse_endpoint_id,
-    parse_relay_url, reset_key, save_peers, validate_peer_name,
-};
+use koh::keys::{Role, load_or_create_key, parse_endpoint_id, parse_relay_url, reset_key};
 use koh::proto::{MAX_CTRL, Request, SessionInfo, recv_msg};
 use koh::server::{ServeOptions, cap, run_serve};
 use koh::{Exit, KohError, Result};
@@ -83,7 +79,6 @@ async fn run(args: Vec<String>) -> Result<Exit> {
     match cmd {
         "id" => cmd_id(rest),
         "key" => cmd_key(rest),
-        "servers" | "clients" => cmd_peers(rest, cmd == "servers"),
         "serve" => cmd_serve(rest).await,
         "exec" => cmd_exec(rest).await,
         "connect" => cmd_connect(rest).await,
@@ -142,122 +137,6 @@ fn cmd_key(args: &[String]) -> Result<Exit> {
         return Err(KohError::usage("refusing to delete key without --yes"));
     }
     reset_key(role, key_file.as_deref())?;
-    Ok(Exit::OK)
-}
-
-/// `--key-file PATH` wherever it is in `args`, and the words that are not it.
-fn key_file_and_rest(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>)> {
-    let (mut key_file, mut rest) = (None, Vec::new());
-    let mut i = 0;
-    while let Some(a) = args.get(i).map(String::as_str) {
-        match a {
-            "--key-file" => key_file = Some(PathBuf::from(take_opt(args, &mut i, a)?)),
-            _ => rest.push(a.to_string()),
-        }
-        i += 1;
-    }
-    Ok((key_file, rest))
-}
-
-/// The words after a subcommand: as many as its usage names, and no more.
-fn words<'a, const N: usize>(clean: &'a [String], usage: &str) -> Result<&'a [String; N]> {
-    let words = clean.get(1..).unwrap_or_default();
-    words.try_into().map_err(|_| KohError::usage(usage))
-}
-
-fn cmd_peers(args: &[String], servers: bool) -> Result<Exit> {
-    let (file, kind) = if servers {
-        ("servers", "server")
-    } else {
-        ("clients", "client")
-    };
-    let (key_file, clean) = key_file_and_rest(args)?;
-    let mut list = if servers {
-        load_servers(key_file.as_deref())?
-    } else {
-        load_clients(key_file.as_deref(), |n, line| {
-            let _ = writeln!(
-                std::io::stderr(),
-                "koh: clients:{n}: ignored, not NAME ID: {line:?}"
-            );
-        })?
-    };
-    match clean.first().map(String::as_str) {
-        None => {
-            for e in &list {
-                let route = match &e.route {
-                    Some(Route::Direct(a)) => format!(" direct={a}"),
-                    Some(Route::Relay(u)) => format!(" relay={u}"),
-                    None => String::new(),
-                };
-                let _ = writeln!(std::io::stdout(), "{} {}{route}", e.name, e.id);
-            }
-        }
-        Some("add") => {
-            let usage = if servers {
-                "usage: koh servers add NAME ID [--direct IP:PORT | --relay-url URL]"
-            } else {
-                "usage: koh clients add NAME ID"
-            };
-            let (Some(name), Some(id_s)) = (clean.get(1), clean.get(2)) else {
-                return Err(KohError::usage(usage));
-            };
-            if !servers && clean.len() > 3 {
-                return Err(KohError::usage(usage));
-            }
-            validate_peer_name(name)?;
-            let id = parse_endpoint_id(id_s)?;
-            let mut route = None;
-            let mut j = 3;
-            while let Some(a) = clean.get(j).map(String::as_str) {
-                match a {
-                    "--direct" => {
-                        let addr: SocketAddr = take_opt(&clean, &mut j, a)?
-                            .parse()
-                            .map_err(|e| KohError::usage(format!("bad --direct: {e}")))?;
-                        route = Some(Route::Direct(addr));
-                    }
-                    "--relay-url" => {
-                        route = Some(Route::Relay(parse_relay_url(&take_opt(
-                            &clean, &mut j, a,
-                        )?)?));
-                    }
-                    _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
-                }
-                j += 1;
-            }
-            list.retain(|e| e.name != *name);
-            list.push(PeerEntry {
-                name: name.clone(),
-                id,
-                route,
-            });
-            save_peers(key_file.as_deref(), file, &list)?;
-        }
-        Some("rm") => {
-            let [name] = words(&clean, &format!("usage: koh {file} rm NAME"))?;
-            let before = list.len();
-            list.retain(|e| e.name != *name);
-            if list.len() == before {
-                return Err(KohError::failed(format!("no {kind} named {name:?}")));
-            }
-            save_peers(key_file.as_deref(), file, &list)?;
-        }
-        Some("rename") => {
-            let [old, new] = words(&clean, &format!("usage: koh {file} rename OLD NEW"))?;
-            validate_peer_name(new)?;
-            let Some(entry) = list.iter_mut().find(|e| e.name == *old) else {
-                return Err(KohError::failed(format!("no {kind} named {old:?}")));
-            };
-            entry.name = new.clone();
-            save_peers(key_file.as_deref(), file, &list)?;
-        }
-        Some(other) => {
-            return Err(KohError::usage(format!(
-                "unknown {file} subcommand {other:?}"
-            )));
-        }
-    }
     Ok(Exit::OK)
 }
 

@@ -384,8 +384,8 @@ impl Client {
 
     /// The program from its first run to its end: shown while the link holds, and run anew
     /// when it does not (in a session, attached to again and redrawn). While there is no link
-    /// the terminal is its own again and says so; what is typed then is held for the next run,
-    /// but the key that leaves, which leaves at once.
+    /// the terminal is its own again and says so; what is typed then is held for the session,
+    /// and dropped when the program is run anew; but the key that leaves, which leaves at once.
     async fn session(&mut self, opts: ConnectOptions, console: &mut Console) -> Result<i32> {
         let mut keys = Keys::default();
         let term = std::env::var("TERM").unwrap_or_default();
@@ -425,8 +425,18 @@ impl Client {
                 }
             };
             let (mut send, mut recv) = match answer {
-                // (A session is started once: one that ended while there was no link is gone.)
+                // (A session is started once: one that ended while there was no link is gone.
+                // A program of none is run anew, and what was typed for the last is not its.)
                 Ok(streams) => {
+                    // (Reads that wait are taken first: koh's key in them still leaves.)
+                    if !asks.create && asks.session.is_none() {
+                        while let Ok(typed) = console.typed.try_recv() {
+                            if let Some(code) = keys.take(&typed, false, false) {
+                                return Ok(code);
+                            }
+                        }
+                        keys = Keys::default();
+                    }
                     asks.create = false;
                     streams
                 }

@@ -15,6 +15,22 @@ binary, its tests and the fuzz targets share code, and any release may change it
 
 ## [Unreleased]
 
+### Changed
+
+- `koh connect` with no `--session`: what is typed while there is no link is dropped when the
+  program is run anew on reconnect, not typed into the fresh run. With `--session NAME` (the same
+  program attached to again) it is still typed when the link is back.
+
+### Removed
+
+- `koh servers` and `koh clients` (list, `add`, `rm`, `rename`). The files stay as they were:
+  edit `servers` (`NAME ID [direct=IP:PORT | relay=URL]` a line) and `clients` (`NAME ID` a line)
+  in the config dir (`$KOH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/koh`, else `~/.config/koh`) by hand,
+  e.g. `echo "box ID direct=IP:PORT" >> "${KOH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/koh}/servers"`,
+  with the ID that `koh id server` prints on the server. In `servers` the first line of a name
+  wins: edit its line, do not append a second. In `clients` every valid line allows its ID: to
+  stop allowing a key, delete its line.
+
 ## [0.20.0] — 2026-11-29
 
 The protocol is new (`koh/23`): clients and servers before this do not work with it.

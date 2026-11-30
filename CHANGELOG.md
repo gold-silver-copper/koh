@@ -27,8 +27,9 @@ binary, its tests and the fuzz targets share code, and any release may change it
   edit `servers` (`NAME ID [direct=IP:PORT | relay=URL]` a line) and `clients` (`NAME ID` a line)
   in the config dir (`$KOH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/koh`, else `~/.config/koh`) by hand,
   e.g. `echo "box ID direct=IP:PORT" >> "${KOH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/koh}/servers"`,
-  with the ID that `koh id server` prints on the server. The first line of a name wins: to change
-  one, edit its line, do not append a second.
+  with the ID that `koh id server` prints on the server. In `servers` the first line of a name
+  wins: edit its line, do not append a second. In `clients` every valid line allows its ID: to
+  stop allowing a key, delete its line.
 
 ## [0.20.0] — 2026-11-29
 

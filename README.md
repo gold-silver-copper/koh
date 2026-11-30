@@ -75,11 +75,12 @@ koh id server
 koh id
 
 # Server: allow the client (a line `NAME ID` in `clients`) and start serving.
-# The first line of a name wins: to change one, edit its line, do not append a second.
+# Every valid line allows its ID: to stop allowing a key, delete its line.
 echo "laptop <client-id>" >> "$cfg/clients"
 koh serve
 
 # Client: name the server (a line `NAME ID [direct=IP:PORT | relay=URL]` in `servers`) and use it
+# The first line of a name wins: to change one, edit its line, do not append a second.
 echo "box <server-id>" >> "$cfg/servers"
 koh exec box -- uname -a
 tar -C src -cf - . | koh exec box --sh 'mkdir -p dst && tar -C dst -xf -'

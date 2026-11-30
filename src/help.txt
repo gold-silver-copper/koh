@@ -12,7 +12,8 @@ Keys & peers:
             ~/.config/koh; with --key-file, the key's. `koh id` makes it (mode 700).
             Edit them by hand, with the ID that `koh id server` prints on the server:
               echo "box ID" >> "${KOH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/koh}/servers"
-            The first line of a name wins: to change one, edit its line, do not append a second.
+            servers: the first line of a name wins (edit it, do not append a second).
+            clients: every valid line allows its ID (to stop allowing one, delete its line).
   koh serve [--direct BIND] [--allow ID]... [--shell PROG] [--no-relay]
             [--max-connections N]   (1 to 65535, 64; past them a client exits 75)
 

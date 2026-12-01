@@ -31,6 +31,13 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
     terminal's size and with your `TERM`, and relays it, as ssh does: what it draws is written
     to your terminal as it comes, and what you type is typed into it. It ends with its program,
     with its status (128 + N if signal N ended it).
+  - **Your terminal is the program's, as with ssh.** Its bytes reach your terminal unfiltered,
+    so it can change what is your terminal's as if run in it directly: the window's title, the
+    colours (palette, foreground, background, the cursor's), the keyboard's flags beneath its
+    own (by popping more than it pushed), a full reset (RIS, which also takes your
+    scrollback). koh puts back only what a program commonly turns on (see *Without a link*),
+    not the title or the colours. Isolating your terminal from a session, by drawing it from
+    the emulator's state instead of passing its bytes on, is planned.
   - Leave it with `Ctrl-] .` (`Ctrl-] Ctrl-]` types one Ctrl-]; any other key after it is
     typed after it). That is koh's one key, as `~.` is ssh's: `koh connect` reads it where you
     type it, in whatever form your terminal sends it, so it leaves with a link or without one,
@@ -52,11 +59,13 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
     own on the server, `koh hold NAME`, that owns the pty, the program and a terminal emulator
     (`fux-vt`) of its screen; `koh serve` reaches it through a socket in a private folder
     (`$XDG_RUNTIME_DIR/koh/sessions/NAME`). Leaving or losing the link leaves the program
-    running. On every attach koh draws the screen as the emulator has it (its rows with their
-    colours, the alternate screen, each screen's saved cursor, the scroll region, the cursor
-    and its pen, and the modes the program set: bracketed paste, mouse, application keys),
-    then passes the program's bytes through; a client that
-    falls more than 1 MiB behind is sent the screen anew in place of what it missed. After a
+    running. On every attach koh redraws the screen as the emulator has it (`fux-vt`'s
+    `Term::replay`: its rows with their colours, the alternate screen, each screen's saved
+    cursor and keyboard flags, the tab stops, the scroll region, the cursor and its pen, the
+    modes the program set, and the colours and title it set), then passes the program's bytes
+    through; a client that falls more than 1 MiB behind is redrawn so in place of what it
+    missed. A redraw resets nothing of your terminal's whole (no RIS, no colours or title put
+    back): what you had scrolled off stays in your scrollback. After a
     lost link koh attaches again by itself. Any number of terminals may show one session. The
     session ends when its program does, and its socket with it.
   - `koh sessions SERVER` lists the sessions that live (`NAME<TAB>attached|detached`), and

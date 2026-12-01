@@ -964,22 +964,22 @@ fn state(prefed: &[u8], drawn: &[u8]) -> String {
     term.feed(prefed);
     term.feed(drawn);
     let shown = term.shown();
-    let (alt, cursor, saved) = (shown.is_alt(), shown.cursor, term.saved(false));
+    let (alt, cursor, saved) = (shown.is_alt(), shown.cursor(), term.saved(false));
     let main = fux_vt::files::render(&term, false).map(|files| files.styled);
     let top = alt.then(|| fux_vt::files::render(&term, true).map(|files| files.styled));
     let said = format!(
         "alt {alt} at {} {} waits {} pen {:?}; main's saved {} {} {:?}; margins {:?}, autowrap {}, ",
-        cursor.row,
-        cursor.col,
+        cursor.row(),
+        cursor.col(),
         cursor.waits_to_wrap(),
         cursor.style(),
-        saved.row,
-        saved.col,
+        saved.row(),
+        saved.col(),
         saved.style(),
         term.margins(),
         shown.autowrap(),
     );
-    let modes = fux_vt::files::modes(&mut term);
+    let modes = fux_vt::files::modes(&term);
     format!("{said}{modes}\nmain:\n{main:?}\nalt:\n{top:?}")
 }
 

@@ -17,6 +17,15 @@ binary, its tests and the fuzz targets share code, and any release may change it
 
 ### Changed
 
+- A session's redraw (on attach, and for a client more than 1 MiB behind) is `fux-vt`'s
+  `Term::replay`, in place of koh's own: it also tells each screen's keyboard flags, the tab
+  stops, the colours and title the program set, character sets, and a cursor in origin mode, and
+  it resets nothing of the terminal's whole (no RIS, no colours put back): the scrollback you had
+  stays.
+- Leaving no longer brings back a title the terminal had put aside (`CSI 23;2t`: koh puts none
+  aside, so it popped one of the user's) nor resets the cursor's colour (OSC 112). A session's
+  program may change your terminal's title, colours and keyboard flags as if run in it directly,
+  as with ssh; the README now says so (isolation, drawing from the emulator's state, is planned).
 - `koh connect` with no `--session`: what is typed while there is no link is dropped when the
   program is run anew on reconnect, not typed into the fresh run. With `--session NAME` (the same
   program attached to again) it is still typed when the link is back.

@@ -8,5 +8,7 @@ Recipes for scripts and agents (no terminal needed but for connect):
   koh exec SERVER --sh 'nohup make >build.log 2>&1 &'  a job that outlives its client
   koh exec SERVER -- tail -n 20 build.log              what it wrote
   koh connect SERVER --session work                    a shell that lives on; run again to attach
+      (attach and a client 1 MiB behind are redrawn from the session's screen; otherwise its
+      bytes reach your terminal as they came, as with ssh: it may set your title and colours)
   koh sessions SERVER                                  NAME<TAB>attached|detached, a line each
   koh output SERVER --session work                     the text of its screen now

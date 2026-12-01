@@ -115,13 +115,13 @@ A wrong endpoint id, or a host someone else now controls.
 
   koh undoes what a program commonly turns on, in one string (`src/client.rs`, `reset`): what was
   cut is ended (CAN, ST), then the frame, the scroll region, the mouse, marked pastes, the
-  focus reports, the keys' modes, the cursor's shape and colour, the colours of text, a link
-  left open, the alternate screen and the title; and one level of keyboard flags, if the
-  program pushed any (where it pushed none, none is taken back: they would be the user's
-  shell's). It is written when the link is lost, and
-  at every end of `koh connect` short of `kill -9`. What a server turned on beyond that list
-  (a character set, keyboard flags set aside more than once) stays until the user types
-  `reset`.
+  focus reports, the keys' modes, the cursor's shape, the pen, a link left open and the
+  alternate screen; and the keyboard flags the program pushed and did not pop, on each screen
+  (where it pushed none, none is taken back: they would be the user's shell's). It is written
+  when the link is lost, and at every end of `koh connect` short of `kill -9`. What a server
+  set beyond that list (the title, the colours, the cursor's colour, a character set, flags
+  popped beneath its own, a full reset that takes the scrollback) stays, as it would after
+  ssh, until the user's terminal is set again (`reset`).
 - **A command's output from it** (`koh exec`) is written to the client's stdout and stderr as
   it came, as ssh writes it: escape sequences included, if those are a terminal.
 - **It learns** what is typed into `koh connect` and reaches it (what was typed while there

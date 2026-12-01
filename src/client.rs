@@ -34,10 +34,11 @@ pub struct DialOptions {
 }
 
 /// What puts a terminal back as koh found it, whatever a program left on: no link open, no paste,
-/// focus or mouse reports, no application keys, the terminal's own cursor shape and colour, the
-/// default pen, a shown cursor, autowrap, the main screen and its title. (The keyboard's flags are
-/// popped by what is still pushed, not here.)
-const LEAVING: &[u8] = b"\x1b]8;;\x1b\\\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b]112\x1b\\\x1b[m\x1b[?25h\x1b[?7h\x1b[?1049l\x1b[23;2t";
+/// focus or mouse reports, no application keys, the terminal's own cursor shape, the default pen,
+/// a shown cursor, autowrap, the main screen. (The keyboard's flags are popped by what is still
+/// pushed, not here.) What koh never sets, a redraw included, is not reset: the title, the
+/// colours, the cursor's colour are left as the program left them, as ssh leaves them.
+const LEAVING: &[u8] = b"\x1b]8;;\x1b\\\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b[m\x1b[?25h\x1b[?7h\x1b[?1049l";
 
 /// What `koh connect` runs on the server: the program (none is the server's shell), and where;
 /// in the session of that name, if one is named.
@@ -503,7 +504,7 @@ struct Console {
 /// What puts the terminal back from whatever a program left it in, the program not being there to:
 /// what was cut is ended (a sequence, a string), then what a frame begins is ended and the
 /// scroll region is the whole screen, and then all that fux's viewer puts back when it leaves
-/// (its modes off, the main screen, the title). The keyboard's flags a program `pushed` are
+/// (its modes off, the main screen). The keyboard's flags a program `pushed` are
 /// popped on the screen it pushed them on: the alternate one's before the main screen is back,
 /// and the main one's after.
 fn reset(pushed: &Pushed) -> Vec<u8> {

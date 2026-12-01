@@ -74,16 +74,19 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
       brings back the user's, as it brings back the cursor), and the keyboard flags beneath
       koh's own entry (on each screen). The program's resets, colours, titles and pops change
       the session's emulator only. While there is no link the session's last screen stays,
-      saying so on its bottom row; nothing is written on your main screen. Assumed of your
-      terminal as koh attaches: no origin mode (DECOM) and no insert mode (IRM), as a shell
-      leaves it; and room for one more keyboard-flags entry on the alternate screen (kitty
-      keeps eight a screen, and drops the oldest for a ninth).
+      saying so on its bottom row; nothing is written on your main screen. Autowrap is never
+      touched: no row is drawn wider than your terminal (one that wraps because the terminal
+      shrank before koh heard is drawn anew with the new size). Assumed of your terminal as koh
+      attaches: no origin mode (DECOM) and no insert mode (IRM), as a shell leaves it.
     - *Mirrored while attached*: the program's keyboard flags (kitty's protocol: koh pushes
       one entry of its own as it attaches, assigns the program's to it, and pops exactly it as
       it leaves), mouse reports, marked pastes, focus reports, application cursor keys and
-      keypad, and the cursor's shape and whether it is shown. Leaving turns those off, and
-      leaves the cursor's shape the terminal's default and autowrap on (koh cannot ask what
-      they were). The bell is passed on.
+      keypad, and the cursor's shape and whether it is shown. Leaving turns those off, as
+      ssh and tmux do: it shows the cursor, and leaves its shape the terminal's default (koh
+      cannot ask what they were). The bell is passed on.
+    - *Not yours to keep, in one case*: koh's keyboard-flags entry is pushed on the alternate
+      screen's stack; if a program left that stack full (kitty keeps eight a screen), kitty
+      drops its oldest entry for koh's, and popping koh's does not bring it back.
     - *Dropped*: what the emulator does not draw: images (sixel, kitty's), the clipboard (OSC
       52), notices, the title. A session's output is not in your terminal's own scrollback
       (scroll it in the program, or read it with `koh output`), and what stays on the screen
@@ -92,9 +95,12 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
       attached or resized; each is drawn the part of it that it has room for, and what is
       outside it is blank.
     - *Leaving* puts the terminal back first, before any of the session's drawing still to be
-      written; a terminal that takes nothing for now (stopped) is put back once it takes
-      again, then, or within a second of koh being told to end (`TERM`, `HUP`, `INT`). Killed
-      (`kill -9`), koh cannot put it back: `reset` does.
+      written (koh writes without waiting, so the rest of a piece being written is given up
+      too); a terminal that takes nothing for now (stopped) is put back once it takes again,
+      then, or within a second of koh being told to end (`TERM`, `HUP`, `INT`). `Ctrl-] .` is
+      heard at once, with or without a link. Killed (`kill -9`), koh cannot put it back:
+      `reset` does. When the program ends, its last screen is written before koh leaves (ten
+      seconds at most for the terminal to take it; past that koh says it did not).
     - A session started by an older koh cannot be attached by this one (it says so); it
       ends with its program.
     - *Answered by the session*: what the program asks of its terminal (its kind, the cursor's

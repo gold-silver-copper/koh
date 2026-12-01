@@ -118,7 +118,7 @@ A wrong endpoint id, or a host someone else now controls.
   go to the session's emulator, and what the user's terminal is sent is koh's drawing of that
   (`fux_vt::Term::frame`), whose every sequence is one of a few (cursor moves, SGR, erasing in
   a row, text, a link, the input modes, the cursor's shape and showing, keyboard flags assigned
-  to koh's own entry, synchronized output, autowrap off), on the alternate screen behind an
+  to koh's own entry, synchronized output), on the alternate screen behind an
   entry of keyboard flags koh pushed. Its title, clipboard, images and notices are dropped; it
   can still show any text anywhere on that screen, ring the bell and make links. (That is what
   koh's server sends; the client does not check it, so a server that is not koh, or someone

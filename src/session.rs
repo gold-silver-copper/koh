@@ -255,7 +255,8 @@ pub(crate) async fn connect(
     .await
     .map_err(|e| match e.code {
         Exit::UNREACHABLE => KohError::failed(format!(
-            "session {name:?} does not answer (one started by an older koh cannot be attached): {}",
+            "session {name:?} does not answer (one started by an older koh, or one that failed, \
+             cannot be attached): {}",
             e.message
         )),
         _ => e,
@@ -425,10 +426,12 @@ struct State {
     resized: Option<Instant>,
 }
 
-/// What a client was last sent, its terminal's size, and whether the program rang the bell since.
+/// What a client was last sent, its terminal's size (that it is drawn for; and the one it said
+/// since, which waits for the next resize), and whether the program rang the bell since.
 struct Out {
     sent: Frame,
     size: ViewSize,
+    asked: Option<ViewSize>,
     bell: bool,
     wake: Arc<Notify>,
 }
@@ -470,15 +473,22 @@ impl Shared {
     }
 
     /// Client `id`'s terminal is `size` now, if it was not: it is drawn for that, and the screen
-    /// is made that size (the last asked wins), at most once each `RESIZES`.
+    /// is made that size (the last asked wins), both at most once each `RESIZES`.
     fn resize(self: &Arc<Self>, id: u64, size: ViewSize) {
         let mut state = self.lock();
-        let Some(out) = state.outs.get_mut(&id).filter(|out| out.size != size) else {
+        let Some(out) = state.outs.get_mut(&id) else {
             return;
         };
-        out.size = size;
-        out.wake.notify_one();
+        if out.asked.unwrap_or(out.size) == size {
+            return;
+        }
+        out.asked = Some(size);
         state.asked = Some(size);
+        self.soon(state);
+    }
+
+    /// What was asked applied (`resized`) now, if `RESIZES` has passed since it last was, or then.
+    fn soon(self: &Arc<Self>, mut state: MutexGuard<'_, State>) {
         if std::mem::replace(&mut state.waits, true) {
             return;
         }
@@ -499,10 +509,22 @@ impl Shared {
         }
     }
 
-    /// The screen made the size last asked for, if it is not, and each client woken.
+    /// Each client drawn for the size it said last, if it is another, and woken; the screen made the
+    /// size last asked for, if it is not, and each client woken.
     fn resized(&self) {
         let mut state = self.lock();
         state.waits = false;
+        state.resized = Some(Instant::now());
+        for out in state.outs.values_mut() {
+            let Some(size) = out.asked.take() else {
+                continue;
+            };
+            let (was, is) = (out.size.tty(), size.tty());
+            out.size = size;
+            if (was.cols, was.rows) != (is.cols, is.rows) {
+                out.wake.notify_one();
+            }
+        }
         let Some(tty) = state.asked.take().map(ViewSize::tty) else {
             return;
         };
@@ -511,27 +533,26 @@ impl Shared {
         if (shown.cols(), shown.rows()) != (cols, rows) {
             state.term.resize(cols, rows);
             let _ = fuxix::set_winsize(&self.master, tty);
-            state.resized = Some(Instant::now());
             state.outs.values().for_each(|out| out.wake.notify_one());
         }
     }
 
-    /// A client attached at `size`, which is the screen's from now: it is sent all of it first.
+    /// A client attached at `size`, which is the screen's from now (once `RESIZES` has passed since
+    /// the last resize): it is sent all of it first, drawn for its size from the start.
     fn attach(self: &Arc<Self>, size: ViewSize) -> (u64, Arc<Notify>) {
-        let (id, wake) = {
-            let mut state = self.lock();
-            let (id, wake) = (state.next, Arc::new(Notify::new()));
-            state.next += 1;
-            let out = Out {
-                sent: Frame::default(),
-                size: ViewSize::default(),
-                bell: false,
-                wake: wake.clone(),
-            };
-            state.outs.insert(id, out);
-            (id, wake)
+        let mut state = self.lock();
+        let (id, wake) = (state.next, Arc::new(Notify::new()));
+        state.next += 1;
+        let out = Out {
+            sent: Frame::default(),
+            size,
+            asked: None,
+            bell: false,
+            wake: wake.clone(),
         };
-        self.resize(id, size);
+        state.outs.insert(id, out);
+        state.asked = Some(size);
+        self.soon(state);
         (id, wake)
     }
 
@@ -722,6 +743,41 @@ mod tests {
         assert_eq!(shown(), (50, 20));
         tokio::time::sleep(RESIZES * 3).await;
         assert_eq!(shown(), (50 + 999 % 7, 20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_terminal_that_says_two_sizes_by_turns_is_drawn_anew_at_most_so_often() {
+        let (writes, _) = pipe::pipe().unwrap();
+        let master = fs::File::from(OwnedFd::from(std::io::pipe().unwrap().1));
+        let shared = Shared::new(Term::new(80, 24), master, writes);
+        let size = |cols, rows| ViewSize {
+            cols,
+            rows,
+            xpixel: 0,
+            ypixel: 0,
+        };
+        let _ = shared.drawn(b"TOP\r\n");
+        let (id, _) = shared.attach(size(80, 24));
+        let (two, _) = shared.attach(size(80, 24));
+        assert!(shared.take(id).0.starts_with(b"\x1b[?2026h") && shared.take(id).0.is_empty());
+        // Two sizes by turns, a thousand times over three seconds, as the program draws and the
+        // frames are taken: the top row, which never changes, is drawn anew no more often than
+        // sizes are applied, for the one that says them and for the other.
+        let mut full = [0; 2];
+        for n in 0..1000u16 {
+            shared.resize(id, size(80 - n % 2 * 20, 24 - n % 2 * 4));
+            let _ = shared.drawn(b"x");
+            for (full, id) in full.iter_mut().zip([id, two]) {
+                let (frame, _) = shared.take(id);
+                *full += usize::from(frame.windows(3).any(|top| top == b"TOP"));
+            }
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        let most = (Duration::from_secs(3).as_millis() / RESIZES.as_millis()) as usize + 2;
+        assert!(
+            full.iter().all(|full| (10..=most).contains(full)),
+            "{full:?} of {most}"
+        );
     }
 
     #[test]

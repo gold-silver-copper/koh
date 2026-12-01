@@ -1060,12 +1060,12 @@ fn each_terminal_attached_shows_the_sessions_screen_and_gets_its_own_back() {
 /// What of a terminal is its user's: its scrollback and main screen, which screen is shown, its
 /// colours, the tab stops, each screen's keyboard flags with those pushed beneath (kitty keeps the
 /// alternate screen's for the next program there), its title with those put aside, its scroll
-/// region and the character set in use. (Read by asking it: the flags are popped and the titles
+/// region, the character set in use and autowrap. (Read by asking it: the flags are popped and the titles
 /// brought back, to be read.)
 fn users(mut term: fux_vt::Term) -> String {
     let main = fux_vt::files::render(&term, false).map(|files| files.styled);
     let history = term.take(0).history;
-    let margins = term.margins();
+    let (margins, wrap) = (term.margins(), term.shown().autowrap());
     // (The character set in use: what a `q` printed is.)
     term.feed(b"\x1b[Hq");
     let shown = fux_vt::files::render(&term, false).map(|files| files.screen);
@@ -1094,7 +1094,7 @@ fn users(mut term: fux_vt::Term) -> String {
     }
     format!(
         "alt {alt}; {colours:?}\ntabs {tabs:?}, flags {flags:?}, titles {titles:?}, margins \
-         {margins:?}, charset {charset:?}\n{history:?}\n{main:?}"
+         {margins:?}, charset {charset:?}, autowrap {wrap}\n{history:?}\n{main:?}"
     )
 }
 
@@ -1103,14 +1103,14 @@ fn what_is_the_users_of_a_terminal_is_as_it_was_after_a_session_whatever_its_pro
     let mut host = Host::start("sess-users", &[]);
     // The user's terminal: lines scrolled off, colours of its own, two titles put aside, tab
     // stops of its own, two entries of keyboard flags on each screen, a scroll region, DEC line
-    // drawing in use, and a prompt on the region's last row.
+    // drawing in use, autowrap off, and a prompt on the region's last row.
     let scrolled: String = (0..30).map(|n| format!("line {n}\r\n")).collect();
     let user = [
         scrolled.as_str(),
         "\x1b]4;1;#123456\x07\x1b]10;#aabbcc\x07\x1b]11;#010203\x07",
         "\x1b]2;first\x07\x1b[22t\x1b]2;second\x07\x1b[22t\x1b]2;mine\x07",
         "\x1b[3g\x1b[5G\x1bH\x1b[13G\x1bH\x1b[70G\x1bH\r\x1b[>1u\x1b[>5u",
-        "\x1b[?1049h\x1b[>7u\x1b[>9u\x1b[?1049l\x1b[3;20r\x1b[20;1H\x1b(0$ ",
+        "\x1b[?1049h\x1b[>7u\x1b[>9u\x1b[?1049l\x1b[3;20r\x1b[?7l\x1b[20;1H\x1b(0$ ",
     ]
     .concat();
     let fresh = || {
@@ -1388,20 +1388,27 @@ fn a_terminal_that_stops_taking_a_sessions_drawing_is_put_back_once_it_takes_aga
         term.feed(user.as_bytes());
         term
     };
-    // (Every cell of another colour than the one before it: a screen of it is many bytes.)
-    let draws = r"echo $$ > $0; while :; do printf '\033[31mfl\033[32moo\033[33md-\033[34mof\033[35m-l\033[36min\033[37mes'; done";
+    // (Every cell of another colour than the one before it: a screen of it is many bytes. Told
+    // to, it draws its last screen and ends.)
+    let draws = r"echo $$ > $0; trap 'printf \033[2J\033[HLAST-SCREEN; exit 3' USR1; while :; do printf '\033[31mfl\033[32moo\033[33md-\033[34mof\033[35m-l\033[36min\033[37mes'; done";
     // A terminal stopped in the middle of the drawing (nobody reads it), and koh told to end, or
-    // left: once the terminal takes again, it is put back, and what was the user's is as it was.
-    for (n, how) in ["-TERM", "-HUP", ""].into_iter().enumerate() {
+    // left, or the program ends: once the terminal takes again (or at once, if it has room for
+    // that), it is put back, the program's last screen shown first, and what was the user's is as
+    // it was.
+    for (n, how) in ["-TERM", "-HUP", "", "end"].into_iter().enumerate() {
         let pty = InTerminal::pty();
         let slave = pty.1.try_clone().unwrap();
         let pid = host.tmp.0.join(format!("pid{n}"));
         let program = ["--", "sh", "-c", draws, pid.to_str().unwrap()];
         let mut tty = host.session_on(pty, &format!("stopped{n}"), &program);
-        let _program = KillPid::new(pid);
+        let program = KillPid::new(pid);
         tty.until("the flood is drawn", |tty| tty.drew(0, b"es"));
         InTerminal::takes_no_more(&slave);
         match how {
+            "end" => {
+                signal(&program.pid(), "-USR1");
+                std::thread::sleep(Duration::from_secs(2));
+            }
             "" => {
                 tty.types(b"\x1d.");
                 std::thread::sleep(Duration::from_secs(2));
@@ -1411,8 +1418,22 @@ fn a_terminal_that_stops_taking_a_sessions_drawing_is_put_back_once_it_takes_aga
                 std::thread::sleep(Duration::from_millis(300));
             }
         }
-        assert!(tty.koh.try_wait().unwrap().is_none(), "{how}: gone");
-        assert_eq!(tty.ends(), Some(0), "{how}");
+        if how == "end" {
+            // (Taken slowly at first: koh hears of the end while the terminal is still behind.)
+            for _ in 0..150 {
+                let mut some = [0u8; 1024];
+                if let Ok(n @ 1..) = tty.tty().read(&mut some) {
+                    tty.drawn.extend_from_slice(&some[..n]);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(tty.ends(), Some(if how == "end" { 3 } else { 0 }), "{how}");
+        if how == "end" {
+            let drawn = String::from_utf8_lossy(&tty.drawn);
+            let (last, left) = (drawn.rfind("LAST-SCREEN"), drawn.rfind("\x1b[?1049l"));
+            assert!(last.is_some() && last < left, "{last:?} {left:?}");
+        }
         let mut after = fresh();
         after.feed(&tty.drawn);
         assert_eq!(users(after), users(fresh()), "{how}");

@@ -26,7 +26,11 @@ binary, its tests and the fuzz targets share code, and any release may change it
   program's questions. Each terminal attached is drawn the part of the session it has room for,
   and blank outside it. While there is no link, the session's screen stays, saying so on its
   bottom row: nothing is written on your main screen. Leaving puts the terminal back before
-  anything of the session's still to be written, and does not reset your scroll region.
+  anything of the session's still to be written, and does not reset your scroll region or turn
+  autowrap on (a session never turns it off). When the program ends, its last screen is written
+  before koh leaves (ten seconds at most). `Ctrl-] .` is heard at once while there is no link,
+  however far behind the terminal is. A terminal's new size is drawn for at most every 50 ms,
+  as the session is resized.
 - **The protocol is `koh/24`**: clients and servers before this do not work with it. A session
   started by a koh before this one cannot be attached (it says so, and draws nothing); it ends
   with its program. A session whose program has ended gives each client attached ten seconds

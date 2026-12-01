@@ -118,26 +118,23 @@ A wrong endpoint id, or a host someone else now controls.
   go to the session's emulator, and what the user's terminal is sent is koh's drawing of that
   (`fux_vt::Term::frame`), whose every sequence is one of a few (cursor moves, SGR, erasing in
   a row, text, a link, the input modes, the cursor's shape and showing, keyboard flags assigned
-  to koh's own entry, synchronized output), on the alternate screen behind an
-  entry of keyboard flags koh pushed. Its title, clipboard, images and notices are dropped; it
-  can still show any text anywhere on that screen, ring the bell and make links. (That is what
-  koh's server sends; the client does not check it, so a server that is not koh, or someone
-  else's, can send what it likes, as above.)
+  to koh's own entry, synchronized output), on the alternate screen. Its title, clipboard,
+  images and notices are dropped; it can still show any text anywhere on that screen, ring the
+  bell and make links. (That is what koh's server sends; the client does not check it, so a
+  server that is not koh, or someone else's, can send what it likes, as above.)
 
   koh undoes what a program commonly turns on, in one string (`src/client.rs`,
   `write_terminal`), from what was written to the terminal (not what was handed to be): what was
-  cut is ended (CAN, ST), then the frame, the scroll region (with no session only: a session
-  never sets one), the mouse, marked pastes, the focus reports, the keys' modes, the cursor's
-  shape, the pen, a link left open and the alternate screen; and the keyboard flags the program
-  pushed and did not pop, on each screen (where it pushed none, none is taken back: they would
-  be the user's shell's); in a session, koh's own entry, on the alternate screen, and no more,
-  before any of the drawing still to be written. It is written at every end of `koh connect`
-  short of `kill -9` (a terminal that takes nothing then is given a second once koh is told to
-  end), and with no session when the link is lost; a session's screen stays while there is no
-  link, its modes off. With no session, what a server set
-  beyond that list (the title, the colours, the cursor's colour, a character set, flags popped
-  beneath its own, a full reset that takes the scrollback) stays, as it would after ssh, until
-  the user's terminal is set again (`reset`); in a session it was never sent.
+  cut is ended (CAN, ST), then the frame, the scroll region (with no session: a session never
+  sets one), the mouse, marked pastes, the focus reports, the keys' modes, the cursor's shape,
+  the pen, a link left open and the alternate screen; and the keyboard flags the program pushed
+  and did not pop, on each screen (where it pushed none, none is taken back: they would be the
+  user's shell's), in a session koh's own entry only, before any drawing still to be written.
+  It is written at every end of `koh connect` short of `kill -9` (a terminal that takes nothing
+  then is given a second once koh is told to end), and with no session when the link is lost.
+  What a server set beyond that list (the title, the colours, the cursor's colour, a character
+  set, flags popped beneath its own, a full reset that takes the scrollback) stays, as it would
+  after ssh, until the user's terminal is set again (`reset`); in a session it was never sent.
 - **A command's output from it** (`koh exec`) is written to the client's stdout and stderr as
   it came, as ssh writes it: escape sequences included, if those are a terminal.
 - **It learns** what is typed into `koh connect` and reaches it (what was typed while there

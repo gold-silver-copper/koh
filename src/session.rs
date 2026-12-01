@@ -347,10 +347,8 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
     let tty = start.size.tty();
     let shared = Shared::new(Term::new(tty.cols.into(), tty.rows.into()), master, writes);
     // (The emulator's answers are written apart from the reading, which a program that does not
-    // read them would hold up; past 16 waiting, more are dropped, on purpose: a program that asks
-    // that much and reads nothing is not waited for, as fux-vt drops answers past its own bound.
-    // Answers and typed keys are written by two tasks, so an answer may come after keys typed
-    // later than its question.)
+    // read them would hold up; past 16 waiting they are dropped, as fux-vt drops past its bound.
+    // So an answer may come after keys typed later than its question.)
     let (answers, mut answering) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
     let answerer = tokio::spawn({
         let shared = shared.clone();
@@ -419,10 +417,9 @@ struct State {
     next: u64,
     /// The program's exit code, once it has ended.
     ended: Option<i32>,
-    /// The size last asked for the screen, while it waits; whether it waits for `RESIZES` to
-    /// pass since the screen was last resized, when.
+    /// The size last asked for the screen, while it waits (for `RESIZES` to pass since the screen
+    /// was last resized, when).
     asked: Option<ViewSize>,
-    waits: bool,
     resized: Option<Instant>,
 }
 
@@ -445,7 +442,6 @@ impl Shared {
             next: 0,
             ended: None,
             asked: None,
-            waits: false,
             resized: None,
         };
         Arc::new(Shared {
@@ -483,45 +479,38 @@ impl Shared {
             return;
         }
         out.asked = Some(size);
-        state.asked = Some(size);
-        self.soon(state);
+        self.soon(state, size);
     }
 
-    /// What was asked applied (`resized`) now, if `RESIZES` has passed since it last was, or then.
-    fn soon(self: &Arc<Self>, mut state: MutexGuard<'_, State>) {
-        if std::mem::replace(&mut state.waits, true) {
+    /// The screen asked to be `size`: what was asked applied (`resized`) now, if `RESIZES` has
+    /// passed since it last was, or then.
+    fn soon(self: &Arc<Self>, mut state: MutexGuard<'_, State>, size: ViewSize) {
+        if state.asked.replace(size).is_some() {
             return;
         }
-        let due = state.resized.map(|resized| resized + RESIZES);
-        let wait = due.map_or(Duration::ZERO, |due| {
-            due.saturating_duration_since(Instant::now())
-        });
+        let due = |at: Instant| (at + RESIZES).saturating_duration_since(Instant::now());
+        let wait = state.resized.map_or(Duration::ZERO, due);
         drop(state);
-        match wait.is_zero() {
-            true => self.resized(),
-            false => {
-                let shared = self.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(wait).await;
-                    shared.resized();
-                });
-            }
+        if wait.is_zero() {
+            return self.resized();
         }
+        let shared = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            shared.resized();
+        });
     }
 
     /// Each client drawn for the size it said last, if it is another, and woken; the screen made the
     /// size last asked for, if it is not, and each client woken.
     fn resized(&self) {
         let mut state = self.lock();
-        state.waits = false;
         state.resized = Some(Instant::now());
+        let cells = |size: ViewSize| (size.tty().cols, size.tty().rows);
         for out in state.outs.values_mut() {
-            let Some(size) = out.asked.take() else {
-                continue;
-            };
-            let (was, is) = (out.size.tty(), size.tty());
-            out.size = size;
-            if (was.cols, was.rows) != (is.cols, is.rows) {
+            if let Some(size) = out.asked.take()
+                && cells(std::mem::replace(&mut out.size, size)) != cells(size)
+            {
                 out.wake.notify_one();
             }
         }
@@ -551,8 +540,7 @@ impl Shared {
             wake: wake.clone(),
         };
         state.outs.insert(id, out);
-        state.asked = Some(size);
-        self.soon(state);
+        self.soon(state, size);
         (id, wake)
     }
 
@@ -685,35 +673,38 @@ mod tests {
             Screen,
             Info,
         }
-        let size = ViewSize {
-            cols: 80,
-            rows: 24,
-            xpixel: 0,
-            ypixel: 0,
-        };
         let said = |hello: &Hello| encode(hello, MAX_CTRL).unwrap();
         let old = |hello: &Old| encode(hello, MAX_CTRL).unwrap();
-        assert!(decode::<Old>(&said(&Hello::Frames(size)), MAX_CTRL).is_err());
-        let attach = decode::<Hello>(&old(&Old::Attach(size)), MAX_CTRL);
+        assert!(decode::<Old>(&said(&Hello::Frames(size(80, 24))), MAX_CTRL).is_err());
+        let attach = decode::<Hello>(&old(&Old::Attach(size(80, 24))), MAX_CTRL);
         assert!(matches!(attach, Ok(Hello::Bytes(_))));
         // (What else they say is said alike.)
         assert_eq!(said(&Hello::Screen), old(&Old::Screen));
         assert_eq!(said(&Hello::Info), old(&Old::Info));
     }
 
+    /// A session's state with no program: an 80x24 screen, and no pty but a pipe's end, which
+    /// takes no size.
+    fn shared() -> Arc<Shared> {
+        let (writes, _) = pipe::pipe().unwrap();
+        let master = fs::File::from(OwnedFd::from(std::io::pipe().unwrap().1));
+        Shared::new(Term::new(80, 24), master, writes)
+    }
+
+    fn size(cols: u16, rows: u16) -> ViewSize {
+        let (xpixel, ypixel) = (0, 0);
+        ViewSize {
+            cols,
+            rows,
+            xpixel,
+            ypixel,
+        }
+    }
+
     #[tokio::test]
     async fn a_size_a_terminal_has_already_draws_nothing_anew_and_sizes_are_applied_at_most_so_often()
      {
-        let (writes, _) = pipe::pipe().unwrap();
-        // (No pty: a pipe's end, which takes no size.)
-        let master = fs::File::from(OwnedFd::from(std::io::pipe().unwrap().1));
-        let shared = Shared::new(Term::new(80, 24), master, writes);
-        let size = |cols, rows| ViewSize {
-            cols,
-            rows,
-            xpixel: 0,
-            ypixel: 0,
-        };
+        let shared = shared();
         let shown = || {
             let state = shared.lock();
             (state.term.shown().cols(), state.term.shown().rows())
@@ -747,15 +738,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_terminal_that_says_two_sizes_by_turns_is_drawn_anew_at_most_so_often() {
-        let (writes, _) = pipe::pipe().unwrap();
-        let master = fs::File::from(OwnedFd::from(std::io::pipe().unwrap().1));
-        let shared = Shared::new(Term::new(80, 24), master, writes);
-        let size = |cols, rows| ViewSize {
-            cols,
-            rows,
-            xpixel: 0,
-            ypixel: 0,
-        };
+        let shared = shared();
         let _ = shared.drawn(b"TOP\r\n");
         let (id, _) = shared.attach(size(80, 24));
         let (two, _) = shared.attach(size(80, 24));

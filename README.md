@@ -65,25 +65,21 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
     no time for and is never behind by more than a screen. After a lost link koh attaches
     again by itself. Any number of terminals may show one session. The session ends when its
     program does, and its socket with it.
-  - **Your terminal is yours** in a session. koh draws it on the alternate screen, entered as
-    it attaches and left as it leaves, as tmux does; what it sends is cells (text, colours,
-    links), the cursor's place, shape and whether it is shown, and the modes and bell below.
+  - **Your terminal is yours** in a session. koh draws it on the alternate screen while
+    attached, as tmux does: cells (text, colours, links), the cursor, the modes and bell below.
     - *Kept as they were*: your main screen and scrollback, the window's title and those put
       aside, the colours (palette, foreground, background, the cursor's), the tab stops, the
-      scroll region, the character sets (the alternate screen is drawn in ASCII; leaving it
-      brings back the user's, as it brings back the cursor), and the keyboard flags beneath
-      koh's own entry (on each screen). The program's resets, colours, titles and pops change
-      the session's emulator only. While there is no link the session's last screen stays,
-      saying so on its bottom row; nothing is written on your main screen. Autowrap is never
-      touched: no row is drawn wider than your terminal (one that wraps because the terminal
-      shrank before koh heard is drawn anew with the new size). Assumed of your terminal as koh
-      attaches: no origin mode (DECOM) and no insert mode (IRM), as a shell leaves it.
-    - *Mirrored while attached*: the program's keyboard flags (kitty's protocol: koh pushes
-      one entry of its own as it attaches, assigns the program's to it, and pops exactly it as
-      it leaves), mouse reports, marked pastes, focus reports, application cursor keys and
-      keypad, and the cursor's shape and whether it is shown. Leaving turns those off, as
-      ssh and tmux do: it shows the cursor, and leaves its shape the terminal's default (koh
-      cannot ask what they were). The bell is passed on.
+      scroll region, autowrap (no row is drawn wider than your terminal), the character sets
+      (a session's is drawn in ASCII), and the keyboard flags beneath koh's own entry (on each
+      screen). The program's resets, colours, titles and pops change the session's emulator
+      only. While there is no link the session's last screen stays, saying so on its bottom
+      row; nothing is written on your main screen. Assumed of your terminal as koh attaches:
+      no origin mode (DECOM) and no insert mode (IRM), as a shell leaves it.
+    - *Mirrored while attached*: the program's keyboard flags (in an entry koh pushes as it
+      attaches and pops as it leaves), mouse reports, marked pastes, focus reports, application
+      cursor keys and keypad, and the cursor's shape and whether it is shown. Leaving turns
+      those off, as ssh and tmux do: it shows the cursor, and leaves its shape the terminal's
+      default (koh cannot ask what they were). The bell is passed on.
     - *Not yours to keep, in one case*: koh's keyboard-flags entry is pushed on the alternate
       screen's stack; if a program left that stack full (kitty keeps eight a screen), kitty
       drops its oldest entry for koh's, and popping koh's does not bring it back.
@@ -95,14 +91,11 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
       attached or resized; each is drawn the part of it that it has room for, and what is
       outside it is blank.
     - *Leaving* puts the terminal back first, before any of the session's drawing still to be
-      written (koh writes without waiting, so the rest of a piece being written is given up
-      too); a terminal that takes nothing for now (stopped) is put back once it takes again,
-      then, or within a second of koh being told to end (`TERM`, `HUP`, `INT`). `Ctrl-] .` is
-      heard at once, with or without a link. Killed (`kill -9`), koh cannot put it back:
-      `reset` does. When the program ends, its last screen is written before koh leaves (ten
-      seconds at most for the terminal to take it; past that koh says it did not).
-    - A session started by an older koh cannot be attached by this one (it says so); it
-      ends with its program.
+      written; a terminal that takes nothing for now (stopped) is put back once it takes again,
+      then, or within a second of koh being told to end (`TERM`, `HUP`, `INT`). Killed
+      (`kill -9`), koh cannot put it back: `reset` does. When the program ends, its last
+      screen is written before koh leaves (ten seconds at most; past that koh says it did not).
+    - A session started by an older koh cannot be attached by this one (it says so).
     - *Answered by the session*: what the program asks of its terminal (its kind, the cursor's
       place, the keyboard flags, the size) is answered by the emulator, not by yours. A
       question about a colour the program did not set is answered for palette 16 to 255 as

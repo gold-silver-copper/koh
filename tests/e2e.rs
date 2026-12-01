@@ -1057,6 +1057,13 @@ fn each_terminal_attached_shows_the_sessions_screen_and_gets_its_own_back() {
     );
 }
 
+/// A terminal of 80 by 24 that was sent `bytes`.
+fn fed(bytes: &[u8]) -> fux_vt::Term {
+    let mut term = fux_vt::Term::new(80, 24);
+    term.feed(bytes);
+    term
+}
+
 /// What of a terminal is its user's: its scrollback and main screen, which screen is shown, its
 /// colours, the tab stops, each screen's keyboard flags with those pushed beneath (kitty keeps the
 /// alternate screen's for the next program there), its title with those put aside, its scroll
@@ -1113,11 +1120,7 @@ fn what_is_the_users_of_a_terminal_is_as_it_was_after_a_session_whatever_its_pro
         "\x1b[?1049h\x1b[>7u\x1b[>9u\x1b[?1049l\x1b[3;20r\x1b[?7l\x1b[20;1H\x1b(0$ ",
     ]
     .concat();
-    let fresh = || {
-        let mut term = fux_vt::Term::new(80, 24);
-        term.feed(user.as_bytes());
-        term
-    };
+    let fresh = || fed(user.as_bytes());
     // The program resets the terminal whole, sets and gives back a colour, brings back five
     // titles, pops nine entries of flags, names the window, and pushes flags of its own.
     let script = concat!(
@@ -1298,15 +1301,13 @@ fn terminals_of_other_sizes_each_show_the_part_of_the_screen_they_have_room_for(
         "printf '\\033[%d;1H%s' $i \"$(printf \"%${2}s\" '' | tr ' ' $((i % 10)))\"; i=$((i + 1)); done; ",
         "printf '\\033[1;1Hsize-%s-%s' $2 $1; fi; sleep 0.05; done",
     );
-    let pty = |cols, rows| {
-        let size = fuxix::Winsize {
-            rows,
-            cols,
-            xpixel: 0,
-            ypixel: 0,
-        };
-        fuxix::pty(size).unwrap()
+    let winsize = |(cols, rows)| fuxix::Winsize {
+        rows,
+        cols,
+        xpixel: 0,
+        ypixel: 0,
     };
+    let pty = |cols, rows| fuxix::pty(winsize((cols, rows))).unwrap();
     // What a terminal of `cols` by `rows` shows of the program's screen of `of`: the part it has
     // room for, and nothing beside.
     let wanted = |(cols, rows): (u16, u16), of: (u16, u16)| -> Vec<String> {
@@ -1339,13 +1340,7 @@ fn terminals_of_other_sizes_each_show_the_part_of_the_screen_they_have_room_for(
                     term.feed(&tty.drawn[*fed..]);
                     *fed = tty.drawn.len();
                     term.resize(size.0.into(), size.1.into());
-                    let size = fuxix::Winsize {
-                        rows: size.1,
-                        cols: size.0,
-                        xpixel: 0,
-                        ypixel: 0,
-                    };
-                    fuxix::set_winsize(tty.tty(), size).unwrap();
+                    fuxix::set_winsize(tty.tty(), winsize(size)).unwrap();
                 }
             }
             for (tty, (term, fed)) in ttys.iter_mut().zip(&mut terms) {
@@ -1382,12 +1377,7 @@ fn terminals_of_other_sizes_each_show_the_part_of_the_screen_they_have_room_for(
 #[test]
 fn a_terminal_that_stops_taking_a_sessions_drawing_is_put_back_once_it_takes_again() {
     let host = Host::start("sess-stopped", &[]);
-    let user = "line\r\n\x1b[3;20r\x1b[20;1H\x1b[>1u$ ";
-    let fresh = || {
-        let mut term = fux_vt::Term::new(80, 24);
-        term.feed(user.as_bytes());
-        term
-    };
+    let fresh = || fed(b"line\r\n\x1b[3;20r\x1b[20;1H\x1b[>1u$ ");
     // (Every cell of another colour than the one before it: a screen of it is many bytes. Told
     // to, it draws its last screen and ends.)
     let draws = r"echo $$ > $0; trap 'printf \033[2J\033[HLAST-SCREEN; exit 3' USR1; while :; do printf '\033[31mfl\033[32moo\033[33md-\033[34mof\033[35m-l\033[36min\033[37mes'; done";
@@ -1408,6 +1398,14 @@ fn a_terminal_that_stops_taking_a_sessions_drawing_is_put_back_once_it_takes_aga
             "end" => {
                 signal(&program.pid(), "-USR1");
                 std::thread::sleep(Duration::from_secs(2));
+                // (Taken slowly at first: koh hears of the end while the terminal is still behind.)
+                for _ in 0..150 {
+                    let mut some = [0u8; 1024];
+                    if let Ok(n @ 1..) = tty.tty().read(&mut some) {
+                        tty.drawn.extend_from_slice(&some[..n]);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
             "" => {
                 tty.types(b"\x1d.");
@@ -1416,16 +1414,6 @@ fn a_terminal_that_stops_taking_a_sessions_drawing_is_put_back_once_it_takes_aga
             how => {
                 signal(&tty.koh.id().to_string(), how);
                 std::thread::sleep(Duration::from_millis(300));
-            }
-        }
-        if how == "end" {
-            // (Taken slowly at first: koh hears of the end while the terminal is still behind.)
-            for _ in 0..150 {
-                let mut some = [0u8; 1024];
-                if let Ok(n @ 1..) = tty.tty().read(&mut some) {
-                    tty.drawn.extend_from_slice(&some[..n]);
-                }
-                std::thread::sleep(Duration::from_millis(10));
             }
         }
         assert_eq!(tty.ends(), Some(if how == "end" { 3 } else { 0 }), "{how}");

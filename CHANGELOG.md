@@ -17,20 +17,14 @@ binary, its tests and the fuzz targets share code, and any release may change it
 
 ### Changed
 
-- A session is drawn from its emulator's state, never passed through: a terminal attached is
-  sent the rows, cursor and modes that changed since what it was sent last (`fux-vt`'s
-  `Term::frame`), on the alternate screen, behind a keyboard-flags entry of koh's own; a slow
-  one skips what it had no time for (no 1 MiB backlog, no redraw). Your terminal's title,
-  colours, tab stops, scrollback and the keyboard flags beneath koh's are never touched; images,
-  OSC 52, notices and titles of a session are dropped; the session's emulator answers its
-  program's questions. Each terminal attached is drawn the part of the session it has room for,
-  and blank outside it. While there is no link, the session's screen stays, saying so on its
-  bottom row: nothing is written on your main screen. Leaving puts the terminal back before
-  anything of the session's still to be written, and does not reset your scroll region or turn
-  autowrap on (a session never turns it off). When the program ends, its last screen is written
-  before koh leaves (ten seconds at most). `Ctrl-] .` is heard at once while there is no link,
-  however far behind the terminal is. A terminal's new size is drawn for at most every 50 ms,
-  as the session is resized.
+- A session is drawn from its emulator's state, never passed through (README, *Your terminal
+  is yours*): each terminal attached is sent what changed since it was sent last (`fux-vt`'s
+  `Term::frame`), at its own size, on the alternate screen behind a keyboard-flags entry of
+  koh's own; a slow one skips what it had no time for (no 1 MiB backlog). Your title, colours,
+  tab stops, scroll region, autowrap, scrollback and the flags beneath koh's are never touched,
+  nor your main screen while there is no link; the emulator answers the program. Leaving puts
+  the terminal back before anything still to be written, but a program's last screen (ten
+  seconds at most); `Ctrl-] .` is heard at once without a link. Sizes apply at most every 50 ms.
 - **The protocol is `koh/24`**: clients and servers before this do not work with it. A session
   started by a koh before this one cannot be attached (it says so, and draws nothing); it ends
   with its program. A session whose program has ended gives each client attached ten seconds

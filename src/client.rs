@@ -35,13 +35,10 @@ pub struct DialOptions {
     pub relay: Option<RelayUrl>,
 }
 
-/// What turns off what a program, or koh's drawing of a session, may have left on: no link open,
-/// no paste, focus or mouse reports, no application keys, the cursor's shape the terminal's default
-/// (koh cannot ask what it was before), the default pen, a shown cursor. (The keyboard's flags are
-/// popped by what is still pushed, not here; and autowrap, which koh's drawing never turns off, is
-/// turned on only when a program with no session may have.) What koh never sets, a redraw included,
-/// is not reset: the title, the colours, the cursor's colour are left as the program left them, as
-/// ssh leaves them.
+/// What turns off what a program, or koh's drawing of a session, may have left on: a link open,
+/// paste, focus and mouse reports, application keys, the cursor's shape (the terminal's default:
+/// koh cannot ask what it was), the pen, a hidden cursor. Not the keyboard's flags (popped as they
+/// were pushed), autowrap (see `reset`), nor what koh never sets: the title, the colours, as ssh.
 const MODES: &str = "\x1b]8;;\x1b\\\x1b[?2004l\x1b[?1004l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1l\x1b>\x1b[0 q\x1b[m\x1b[?25h";
 
 /// What ends what was cut (a sequence, a string), and what a frame begins (synchronized output).
@@ -406,8 +403,7 @@ impl Client {
             session: opts.session,
             create: true,
         };
-        // (What the writer is to be handed before the next attempt: that the link is lost, and
-        // that there is none.)
+        // (What the writer is handed before the next attempt: the link lost, and none.)
         let (mut attempt, mut told) = (0, Vec::new());
         loop {
             asks.size = console.size();
@@ -450,8 +446,7 @@ impl Client {
                     continue;
                 }
                 // (A session attached to before, and gone: it ended while this terminal was away,
-                // or did not take its last screen in the 10 s it is given, which no one can tell
-                // here from a lost link.)
+                // or its last screen was not taken in time, which is no different here.)
                 Err((_, e)) if e.code == Exit::NOT_FOUND && attempt > 0 => {
                     let lost = "it ended meanwhile; its last screen and code did not reach here";
                     return Err(KohError::new(e.code, format!("{}: {lost}", e.message)));
@@ -479,12 +474,8 @@ type Attaching = std::result::Result<(SendStream, RecvStream), (bool, KohError)>
 const LAST: Duration = Duration::from_secs(10);
 
 /// Waits, `LAST` at most, until the writer has written all it was handed: why it did not, if
-/// it did not (the writer gone, as a write failed, or the time up). With no writer there is
-/// nothing to write.
-async fn written(out: Option<&mpsc::Sender<Put>>) -> std::result::Result<(), &'static str> {
-    let Some(out) = out else {
-        return Ok(());
-    };
+/// it did not (the writer gone, as a write failed, or the time up).
+async fn written(out: &mpsc::Sender<Put>) -> std::result::Result<(), &'static str> {
     let (done, written) = tokio::sync::oneshot::channel();
     let drained = async {
         out.send(Put::Written(done)).await.ok()?;
@@ -523,24 +514,20 @@ struct Console {
     reader: Option<std::thread::JoinHandle<()>>,
     /// What is written, in order; the thread that writes it (`write_terminal`), until this is
     /// closed; and whether koh is leaving, which a session's drawing is given up for.
-    out: Option<mpsc::Sender<Put>>,
-    writer: Option<std::thread::JoinHandle<()>>,
+    out: mpsc::Sender<Put>,
+    writer: std::thread::JoinHandle<()>,
     leaving: Arc<AtomicBool>,
 }
 
-/// What a session is drawn behind: the alternate screen (1049, which saves the cursor with its
-/// character sets as DECSC does, for leaving it to bring back), on which the text is ASCII (G0, shifted
-/// in), and an entry of koh's own on top of its keyboard's flags, which the session's flags are
-/// assigned to. Leaving pops that entry, there, and leaves the alternate screen: what is the user's
-/// (the main screen, the scrollback, the scroll region, the character sets, the flags beneath) is as it
-/// was.
+/// What a session is drawn behind: the alternate screen (1049 saves the cursor with its character
+/// sets, which leaving brings back), its text ASCII (G0, shifted in), and an entry of koh's own on
+/// the keyboard's flags, assigned the session's. Leaving pops that entry and leaves the alternate
+/// screen: the main screen, scrollback, scroll region, character sets and flags beneath stay.
 const ENTERING: &str = "\x1b[?1049h\x1b(B\x0f\x1b[>0u";
 
-/// What puts the terminal back from whatever a program with no session left it in, the program not
-/// being there to: what was cut is ended, the scroll region is the whole screen, and then all that
-/// fux's viewer puts back when it leaves (its modes off, autowrap on, the main screen). The
-/// keyboard's flags a program `pushed` are popped on the screen it pushed them on: the alternate
-/// one's before the main screen is back, and the main one's after.
+/// What puts the terminal back from what a program with no session left: what was cut ended, the
+/// scroll region whole, `MODES`, autowrap on, the main screen; the flags a program `pushed` popped
+/// on the screen it pushed them on (the alternate one's before the main screen is back).
 fn reset(pushed: &Pushed) -> String {
     let pops = |n: usize| match n {
         0 => String::new(),
@@ -566,29 +553,28 @@ enum Put {
 /// The most written at once.
 const PIECE: usize = 4 << 10;
 
-/// Writes `bytes` to the terminal, giving up the rest of them (false) as soon as `gone`: the
-/// terminal is written without waiting (`own`), and waited for 50 ms at a time, so that what is
-/// to be written next is not behind a write that waits. (Where it cannot be, a `PIECE` at a time.)
+/// Writes `bytes`, giving up the rest once `gone`: whether no write failed. Written without waiting
+/// (`own`), waited for 50 ms at a time, so that what comes next is not behind a write that waits
+/// (where it cannot be, a `PIECE` at a time).
 fn write_out(
     out: &mut (impl Write + std::os::fd::AsFd),
     mut bytes: &[u8],
     gone: impl Fn() -> bool,
-) -> std::io::Result<bool> {
-    while !bytes.is_empty() {
-        if gone() {
-            return Ok(false);
-        }
+) -> bool {
+    while !bytes.is_empty() && !gone() {
         match out.write(bytes.get(..PIECE.min(bytes.len())).unwrap_or_default()) {
-            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(0) => return false,
             Ok(n) => bytes = bytes.get(n..).unwrap_or_default(),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                fuxix::wait([(Some(out.as_fd()), fuxix::POLLOUT)], 50)?;
+                if fuxix::wait([(Some(out.as_fd()), fuxix::POLLOUT)], 50).is_err() {
+                    return false;
+                }
             }
-            Err(e) => return Err(e),
+            Err(_) => return false,
         }
     }
-    Ok(true)
+    true
 }
 
 /// The terminal `output` is, opened anew to be written without waiting: O_NONBLOCK on a file
@@ -599,12 +585,11 @@ fn own(output: File) -> File {
     {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-        // (O_NONBLOCK and O_NOCTTY, the same on Linux's x86-64 and arm64.)
-        const FLAGS: i32 = 0o4000 | 0o400;
         let path = format!("/proc/self/fd/{}", output.as_raw_fd());
-        let opened = std::fs::OpenOptions::new()
+        // (O_NONBLOCK and O_NOCTTY, the same on Linux's x86-64 and arm64.)
+        let opened = File::options()
             .write(true)
-            .custom_flags(FLAGS)
+            .custom_flags(0o4000 | 0o400)
             .open(path);
         let is = |file: &File| file.metadata().map(|m| (m.dev(), m.ino(), m.rdev())).ok();
         if let Ok(opened) = opened
@@ -617,71 +602,58 @@ fn own(output: File) -> File {
     output
 }
 
-/// The terminal's writer: writes what it is handed, and as it ends (`puts` closed) puts back what
-/// it wrote. What is on the terminal is known by what was written, not handed: a session's screen
-/// is entered (`ENTERING`) as its first drawing is written, and a program's pushes are counted as
-/// they are. In a session (`framed`), once koh is `leaving`, the rest of the drawing being written
-/// and all that waits are dropped, and the terminal is put back next: on the alternate screen what
-/// was cut does not matter. A program's output with no session is all written: it is the user's.
-/// While there is no link, a session's screen stays entered, its modes off and the flags of koh's
-/// entry none, and says so on its bottom row: nothing is written on the main screen.
-/// Writes all of `bytes` to the terminal, however long it takes: whether it could.
-fn write_all(out: &mut (impl Write + std::os::fd::AsFd), bytes: &[u8]) -> bool {
-    write_out(out, bytes, || false).is_ok()
-}
-
+/// The terminal's writer: writes what it is handed and, as it ends (`puts` closed), puts back what
+/// was written (not handed): a session's screen entered (`ENTERING`), a program's pushes. In a
+/// session (`framed`), once koh is `leaving`, the drawing being written and all that waits are
+/// dropped, and the terminal put back next; a program's output with no session is all written.
+/// While there is no link a session's screen stays, its modes off, saying so on its bottom row.
 fn write_terminal(
     mut puts: mpsc::Receiver<Put>,
     mut out: impl Write + std::os::fd::AsFd,
     framed: bool,
     leaving: &AtomicBool,
 ) {
-    // Whether anything was drawn since the terminal was put back last (a session's screen
-    // entered), the keyboard's flags a program pushed meanwhile, and whether the cursor is on the
-    // line of koh's that says there is no link.
+    // Whether anything was drawn since the terminal was put back (a session's screen entered),
+    // the flags a program pushed meanwhile, and whether the cursor is on the no-link line.
     let (mut drawn, mut pushed, mut said) = (false, Pushed::default(), false);
-    let gone = || framed && leaving.load(Ordering::Relaxed);
+    let (gone, all) = (|| framed && leaving.load(Ordering::Relaxed), || false);
     while let Some(put) = puts.blocking_recv() {
         if gone() {
             break;
         }
+        // (The screen is entered whole; what is drawn and said on it is given up for leaving.)
+        let shows = matches!(put, Put::Drawn(_) | Put::NoLink(_));
+        if shows
+            && framed
+            && !std::mem::replace(&mut drawn, true)
+            && !write_out(&mut out, ENTERING.as_bytes(), all)
+        {
+            return;
+        }
         let written = match put {
             Put::Drawn(bytes) => {
-                let enter = !std::mem::replace(&mut drawn, true) && framed;
-                said &= framed;
-                if enter && !write_all(&mut out, ENTERING.as_bytes()) {
-                    return;
+                (drawn, said) = (true, false);
+                let written = write_out(&mut out, &bytes, gone);
+                if written && !framed {
+                    pushed.saw(&bytes);
                 }
-                match write_out(&mut out, &bytes, gone) {
-                    Ok(true) if !framed => {
-                        pushed.saw(&bytes);
-                        true
-                    }
-                    written => written.is_ok(),
-                }
+                written
             }
             Put::Reset if framed => {
-                !drawn || write_all(&mut out, format!("{CUT}{MODES}\x1b[=0;1u").as_bytes())
+                !drawn || write_out(&mut out, format!("{CUT}{MODES}\x1b[=0;1u").as_bytes(), all)
             }
             Put::Reset => {
                 let reset = reset(&std::mem::take(&mut pushed));
-                !std::mem::take(&mut drawn) || write_all(&mut out, reset.as_bytes())
+                !std::mem::take(&mut drawn) || write_out(&mut out, reset.as_bytes(), all)
             }
             Put::NoLink(cols) => {
                 let text = NO_LINK.get(..cols).unwrap_or(NO_LINK);
-                let start = match framed {
-                    true if std::mem::replace(&mut drawn, true) => "",
-                    true => ENTERING,
-                    false if std::mem::replace(&mut said, true) => "\r",
-                    false => "\r\n",
-                };
-                // (The screen is entered whole; what is said on it is given up for leaving.)
                 let line = match framed {
                     true => format!("\x1b[m\x1b[999;1H\x1b[2K{text}"),
-                    false => format!("{start}{text}\x1b[K"),
+                    false if std::mem::replace(&mut said, true) => format!("\r{text}\x1b[K"),
+                    false => format!("\r\n{text}\x1b[K"),
                 };
-                (!framed || write_all(&mut out, start.as_bytes()))
-                    && write_out(&mut out, line.as_bytes(), gone).is_ok()
+                write_out(&mut out, line.as_bytes(), gone)
             }
             Put::Written(done) => {
                 let _ = done.send(());
@@ -697,8 +669,8 @@ fn write_terminal(
         (true, false) => reset(&pushed),
         (false, _) => String::new(),
     };
-    let wipe = if said && !framed { "\r\x1b[K" } else { "" };
-    write_all(&mut out, format!("{left}{wipe}").as_bytes());
+    let wipe = if said { "\r\x1b[K" } else { "" };
+    write_out(&mut out, format!("{left}{wipe}").as_bytes(), all);
 }
 
 /// The keyboard's flags a program pushed (kitty's protocol, `ESC [ > N u`) and has not popped
@@ -813,8 +785,8 @@ impl Console {
             typed,
             wake: Some(wake),
             reader: Some(reader),
-            out: Some(out),
-            writer: Some(writer),
+            out,
+            writer,
             leaving,
         })
     }
@@ -836,9 +808,7 @@ impl Console {
         let Console { typed, out, .. } = self;
         let attempt = async {
             for put in told.drain(..) {
-                if let Some(out) = out.as_ref() {
-                    let _ = out.send(put).await;
-                }
+                let _ = out.send(put).await;
             }
             attempt.await
         };
@@ -856,16 +826,14 @@ impl Console {
     }
 
     /// Lets the terminal go: put back (a session's drawing given up for it), what it said of the
-    /// link wiped, all of that written, and then its mode. That is waited for as long as the
-    /// terminal takes, until koh is `told` to end: from then on it is given a second, whatever it
-    /// does (a terminal stopped longer is not put back, nor is one whose koh is killed).
+    /// link wiped, and then its mode. That is waited for as long as the terminal takes, until koh
+    /// is `told` to end: from then on it is given a second (a terminal stopped longer is not).
     async fn close(mut self, told: impl Future<Output = ()>) {
         self.leaving.store(true, Ordering::Relaxed);
+        let (out, writer) = (self.out, self.writer);
         let written = async {
-            self.out = None;
-            if let Some(writer) = self.writer.take() {
-                let _ = tokio::task::spawn_blocking(move || writer.join()).await;
-            }
+            drop(out);
+            let _ = tokio::task::spawn_blocking(move || writer.join()).await;
         };
         let bound = async {
             told.await;
@@ -899,17 +867,13 @@ impl Console {
             loop {
                 match recv_msg::<ViewOutput>(recv, VIEW_FRAME).await {
                     Ok(ViewOutput::Bytes(bytes)) => {
-                        let Some(out) = out.as_ref() else {
-                            return Ok(Some(0));
-                        };
                         if out.send(Put::Drawn(bytes)).await.is_err() {
                             return Ok(Some(0));
                         }
                     }
-                    // (`Exit` says the last screen was handed to the writer, not written: it is
-                    // written before koh leaves, which a detach or a signal does not wait for.)
+                    // (Its last screen is written first: a detach or signal does not wait for it.)
                     Ok(ViewOutput::Exit(code)) => {
-                        return match written(out.as_ref()).await {
+                        return match written(out).await {
                             Ok(()) => Ok(Some(code)),
                             Err(why) => Err(KohError::failed(format!(
                                 "the program ended ({code}), and its last screen was not shown: \
@@ -1204,24 +1168,15 @@ mod tests {
         // entered, given up between two pieces of the first, and put back, none of the second
         // written; a program's (no session) is all written, and then put back.
         for framed in [true, false] {
-            let (mut read, write) = std::io::pipe().unwrap();
-            let write = own(File::from(std::os::fd::OwnedFd::from(write)));
-            let (puts, handed) = mpsc::channel(1);
-            let leaving = Arc::new(AtomicBool::new(false));
-            let writer = std::thread::spawn({
-                let leaving = leaving.clone();
-                move || write_terminal(handed, write, framed, &leaving)
-            });
+            let (read, write) = pipe();
+            let (puts, leaving, writer) = writer(own(write), framed);
             puts.blocking_send(Put::Drawn(vec![b'x'; 1 << 20])).unwrap();
             puts.blocking_send(Put::Drawn(b"\x1b[>1uy".to_vec()))
                 .unwrap();
             std::thread::sleep(Duration::from_millis(100));
             leaving.store(true, Ordering::Relaxed);
             drop(puts);
-            let mut all = Vec::new();
-            read.read_to_end(&mut all).unwrap();
-            writer.join().unwrap();
-            let all = String::from_utf8(all).unwrap();
+            let all = String::from_utf8(all(read, writer)).unwrap();
             let xs = all.matches('x').count();
             if framed {
                 let left = format!("{CUT}\x1b[<1u{MODES}\x1b[?1049l");
@@ -1243,6 +1198,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A pipe, its end to write a `File`.
+    fn pipe() -> (std::io::PipeReader, File) {
+        let (read, write) = std::io::pipe().unwrap();
+        (read, File::from(std::os::fd::OwnedFd::from(write)))
+    }
+
+    /// A writer of `out`, as a console starts one: what it is handed, whether koh is leaving.
+    fn writer(
+        out: impl Write + std::os::fd::AsFd + Send + 'static,
+        framed: bool,
+    ) -> (
+        mpsc::Sender<Put>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (puts, handed) = mpsc::channel(1);
+        let leaving = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let leaving = leaving.clone();
+            move || write_terminal(handed, out, framed, &leaving)
+        });
+        (puts, leaving, writer)
+    }
+
+    /// All that is read of `read`, once `writer` has ended.
+    fn all(mut read: std::io::PipeReader, writer: std::thread::JoinHandle<()>) -> Vec<u8> {
+        let mut all = Vec::new();
+        read.read_to_end(&mut all).unwrap();
+        writer.join().unwrap();
+        all
     }
 
     /// A terminal that takes `room` bytes, and then cannot be written.
@@ -1272,24 +1259,15 @@ mod tests {
     async fn a_last_screen_the_terminal_could_not_be_written_is_not_said_to_be_shown() {
         // The terminal takes the session's screen being entered, and then fails as the last
         // screen is written: that is told apart from its being written.
-        let (mut read, write) = std::io::pipe().unwrap();
-        let sink = Breaks(
-            File::from(std::os::fd::OwnedFd::from(write)),
-            ENTERING.len(),
-        );
-        let (puts, handed) = mpsc::channel(4);
-        let leaving = AtomicBool::new(false);
-        let writer = std::thread::spawn(move || write_terminal(handed, sink, true, &leaving));
+        let (read, write) = pipe();
+        let (puts, _, writer) = writer(Breaks(write, ENTERING.len()), true);
         puts.send(Put::Drawn(b"LAST".to_vec())).await.unwrap();
         assert_eq!(
-            written(Some(&puts)).await,
+            written(&puts).await,
             Err("the terminal could not be written")
         );
         drop(puts);
-        writer.join().unwrap();
-        let mut all = Vec::new();
-        read.read_to_end(&mut all).unwrap();
-        assert_eq!(all, ENTERING.as_bytes());
+        assert_eq!(all(read, writer), ENTERING.as_bytes());
     }
 
     #[test]
@@ -1297,28 +1275,20 @@ mod tests {
         // The terminal takes nothing for now (a full pipe) as the writer is saying there is no
         // link, and koh leaves meanwhile: the screen is entered whole, nothing of what was to be
         // said on it is written, and the terminal is put back.
-        let (mut read, write) = std::io::pipe().unwrap();
-        let write = own(File::from(std::os::fd::OwnedFd::from(write)));
+        let (read, write) = pipe();
+        let write = own(write);
         let mut fill = own(write.try_clone().unwrap());
         let mut filled = 0;
         while let Ok(n @ 1..) = fill.write(&[b'f'; 4096]) {
             filled += n;
         }
-        let (puts, handed) = mpsc::channel(1);
-        let leaving = Arc::new(AtomicBool::new(false));
-        let writer = std::thread::spawn({
-            let leaving = leaving.clone();
-            move || write_terminal(handed, write, true, &leaving)
-        });
+        let (puts, leaving, writer) = writer(write, true);
         puts.blocking_send(Put::NoLink(80)).unwrap();
         // (One waits behind it: handed once the writer has taken what is said of no link.)
         puts.blocking_send(Put::Reset).unwrap();
         leaving.store(true, Ordering::Relaxed);
         drop((puts, fill));
-        let mut all = Vec::new();
-        read.read_to_end(&mut all).unwrap();
-        writer.join().unwrap();
-        let all = String::from_utf8(all.split_off(filled)).unwrap();
+        let all = String::from_utf8(all(read, writer).split_off(filled)).unwrap();
         let left = format!("{CUT}\x1b[<1u{MODES}\x1b[?1049l");
         assert!(
             all.starts_with(ENTERING) && all.ends_with(&left) && !all.contains(NO_LINK),
@@ -1337,7 +1307,7 @@ mod tests {
         };
         let (master, slave) = fuxix::pty(size).unwrap();
         let console = Console::open(slave.try_clone().unwrap(), slave, true).unwrap();
-        let out = console.out.as_ref().unwrap();
+        let out = &console.out;
         out.send(Put::Drawn(vec![b'x'; 1 << 20])).await.unwrap();
         out.send(Put::Drawn(b"y".to_vec())).await.unwrap();
         (master, console)
@@ -1371,14 +1341,9 @@ mod tests {
         let (master, console) = stalled().await;
         let stop = Arc::new(AtomicBool::new(false));
         let reader = read_after(master, Duration::from_millis(500), stop.clone());
-        console
-            .out
-            .as_ref()
-            .unwrap()
-            .send(Put::Drawn(b"LAST".to_vec()))
-            .await
-            .unwrap();
-        assert_eq!(written(console.out.as_ref()).await, Ok(()));
+        let last = console.out.send(Put::Drawn(b"LAST".to_vec()));
+        last.await.unwrap();
+        assert_eq!(written(&console.out).await, Ok(()));
         console.close(std::future::pending()).await;
         stop.store(true, Ordering::Relaxed);
         let all = reader.join().unwrap();

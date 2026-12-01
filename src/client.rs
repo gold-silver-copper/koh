@@ -1245,22 +1245,41 @@ mod tests {
         }
     }
 
+    /// A terminal that takes `room` bytes, and then cannot be written.
+    struct Breaks(File, usize);
+
+    impl Write for Breaks {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let n = bytes.len().min(self.1);
+            if n == 0 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.1 -= n;
+            self.0.write(&bytes[..n])
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::os::fd::AsFd for Breaks {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_last_screen_the_terminal_could_not_be_written_is_not_said_to_be_shown() {
-        // The terminal is gone (a pipe nobody can read): the writer fails on the last screen, and
-        // that is told apart from its being written.
-        let (read, write) = std::io::pipe().unwrap();
-        drop(read);
+        // The terminal takes the session's screen being entered, and then fails as the last
+        // screen is written: that is told apart from its being written.
+        let (mut read, write) = std::io::pipe().unwrap();
+        let sink = Breaks(
+            File::from(std::os::fd::OwnedFd::from(write)),
+            ENTERING.len(),
+        );
         let (puts, handed) = mpsc::channel(4);
         let leaving = AtomicBool::new(false);
-        let writer = std::thread::spawn(move || {
-            write_terminal(
-                handed,
-                File::from(std::os::fd::OwnedFd::from(write)),
-                true,
-                &leaving,
-            )
-        });
+        let writer = std::thread::spawn(move || write_terminal(handed, sink, true, &leaving));
         puts.send(Put::Drawn(b"LAST".to_vec())).await.unwrap();
         assert_eq!(
             written(Some(&puts)).await,
@@ -1268,6 +1287,9 @@ mod tests {
         );
         drop(puts);
         writer.join().unwrap();
+        let mut all = Vec::new();
+        read.read_to_end(&mut all).unwrap();
+        assert_eq!(all, ENTERING.as_bytes());
     }
 
     #[test]
@@ -1289,7 +1311,8 @@ mod tests {
             move || write_terminal(handed, write, true, &leaving)
         });
         puts.blocking_send(Put::NoLink(80)).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        // (One waits behind it: handed once the writer has taken what is said of no link.)
+        puts.blocking_send(Put::Reset).unwrap();
         leaving.store(true, Ordering::Relaxed);
         drop((puts, fill));
         let mut all = Vec::new();

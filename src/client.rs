@@ -478,18 +478,23 @@ type Attaching = std::result::Result<(SendStream, RecvStream), (bool, KohError)>
 /// How long the terminal is waited for to take a program's last screen, once it has ended.
 const LAST: Duration = Duration::from_secs(10);
 
-/// Waits, `LAST` at most, until the writer has written all it was handed: whether it did (or is
-/// gone, which writes nothing more).
-async fn written(out: Option<&mpsc::Sender<Put>>) -> bool {
+/// Waits, `LAST` at most, until the writer has written all it was handed: why it did not, if
+/// it did not (the writer gone, as a write failed, or the time up). With no writer there is
+/// nothing to write.
+async fn written(out: Option<&mpsc::Sender<Put>>) -> std::result::Result<(), &'static str> {
+    let Some(out) = out else {
+        return Ok(());
+    };
     let (done, written) = tokio::sync::oneshot::channel();
     let drained = async {
-        if let Some(out) = out
-            && out.send(Put::Written(done)).await.is_ok()
-        {
-            let _ = written.await;
-        }
+        out.send(Put::Written(done)).await.ok()?;
+        written.await.ok()
     };
-    tokio::time::timeout(LAST, drained).await.is_ok()
+    match tokio::time::timeout(LAST, drained).await {
+        Ok(Some(())) => Ok(()),
+        Ok(None) => Err("the terminal could not be written"),
+        Err(_) => Err("the terminal did not take it in time"),
+    }
 }
 
 /// The most typed bytes that wait for a link. More that is typed while there is none is lost.
@@ -670,11 +675,13 @@ fn write_terminal(
                     false if std::mem::replace(&mut said, true) => "\r",
                     false => "\r\n",
                 };
+                // (The screen is entered whole; what is said on it is given up for leaving.)
                 let line = match framed {
-                    true => format!("{start}\x1b[m\x1b[999;1H\x1b[2K{text}"),
+                    true => format!("\x1b[m\x1b[999;1H\x1b[2K{text}"),
                     false => format!("{start}{text}\x1b[K"),
                 };
-                write_all(&mut out, line.as_bytes())
+                (!framed || write_all(&mut out, start.as_bytes()))
+                    && write_out(&mut out, line.as_bytes(), gone).is_ok()
             }
             Put::Written(done) => {
                 let _ = done.send(());
@@ -903,10 +910,10 @@ impl Console {
                     // written before koh leaves, which a detach or a signal does not wait for.)
                     Ok(ViewOutput::Exit(code)) => {
                         return match written(out.as_ref()).await {
-                            true => Ok(Some(code)),
-                            false => Err(KohError::failed(format!(
-                                "the program ended ({code}), and the terminal did not take its \
-                                 last screen in {} s",
+                            Ok(()) => Ok(Some(code)),
+                            Err(why) => Err(KohError::failed(format!(
+                                "the program ended ({code}), and its last screen was not shown: \
+                                 {why} ({} s at most)",
                                 LAST.as_secs()
                             ))),
                         };
@@ -1238,6 +1245,64 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_last_screen_the_terminal_could_not_be_written_is_not_said_to_be_shown() {
+        // The terminal is gone (a pipe nobody can read): the writer fails on the last screen, and
+        // that is told apart from its being written.
+        let (read, write) = std::io::pipe().unwrap();
+        drop(read);
+        let (puts, handed) = mpsc::channel(4);
+        let leaving = AtomicBool::new(false);
+        let writer = std::thread::spawn(move || {
+            write_terminal(
+                handed,
+                File::from(std::os::fd::OwnedFd::from(write)),
+                true,
+                &leaving,
+            )
+        });
+        puts.send(Put::Drawn(b"LAST".to_vec())).await.unwrap();
+        assert_eq!(
+            written(Some(&puts)).await,
+            Err("the terminal could not be written")
+        );
+        drop(puts);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn what_is_said_of_no_link_is_given_up_for_leaving_once_it_is_being_written() {
+        // The terminal takes nothing for now (a full pipe) as the writer is saying there is no
+        // link, and koh leaves meanwhile: the screen is entered whole, nothing of what was to be
+        // said on it is written, and the terminal is put back.
+        let (mut read, write) = std::io::pipe().unwrap();
+        let write = own(File::from(std::os::fd::OwnedFd::from(write)));
+        let mut fill = own(write.try_clone().unwrap());
+        let mut filled = 0;
+        while let Ok(n @ 1..) = fill.write(&[b'f'; 4096]) {
+            filled += n;
+        }
+        let (puts, handed) = mpsc::channel(1);
+        let leaving = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let leaving = leaving.clone();
+            move || write_terminal(handed, write, true, &leaving)
+        });
+        puts.blocking_send(Put::NoLink(80)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        leaving.store(true, Ordering::Relaxed);
+        drop((puts, fill));
+        let mut all = Vec::new();
+        read.read_to_end(&mut all).unwrap();
+        writer.join().unwrap();
+        let all = String::from_utf8(all.split_off(filled)).unwrap();
+        let left = format!("{CUT}\x1b[<1u{MODES}\x1b[?1049l");
+        assert!(
+            all.starts_with(ENTERING) && all.ends_with(&left) && !all.contains(NO_LINK),
+            "{all:?}"
+        );
+    }
+
     /// A terminal (a pty's) that koh's console is open on, framed, and that takes nothing: its
     /// writer holds a drawing bigger than the terminal does, and another waits.
     async fn stalled() -> (File, Console) {
@@ -1290,7 +1355,7 @@ mod tests {
             .send(Put::Drawn(b"LAST".to_vec()))
             .await
             .unwrap();
-        assert!(written(console.out.as_ref()).await);
+        assert_eq!(written(console.out.as_ref()).await, Ok(()));
         console.close(std::future::pending()).await;
         stop.store(true, Ordering::Relaxed);
         let all = reader.join().unwrap();

@@ -1270,6 +1270,8 @@ mod tests {
         assert_eq!(all(read, writer), ENTERING.as_bytes());
     }
 
+    // (Only where the terminal is written without waiting: elsewhere filling the pipe waits.)
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_is_said_of_no_link_is_given_up_for_leaving_once_it_is_being_written() {
         // The terminal takes nothing for now (a full pipe) as the writer is saying there is no

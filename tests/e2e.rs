@@ -955,32 +955,17 @@ fn a_session_outlives_its_client_and_koh_serve_and_ends_with_its_program() {
     assert_eq!(output.0, Some(127));
 }
 
-/// A terminal's state, as far as a program's next bytes act on it: which screen is shown, both
-/// screens' rows with their looks, the cursor and its pen, the saved cursor of the main screen,
-/// the scroll region and the input modes; after `prefed`, what the terminal had before, and then
-/// what it was sent.
+/// What a terminal shows, after `prefed` (what it had before) and what it was sent: the screen
+/// shown, its rows with their looks, the cursor and whether it is shown, and the input modes.
 fn state(prefed: &[u8], drawn: &[u8]) -> String {
     let mut term = fux_vt::Term::new(80, 24);
     term.feed(prefed);
     term.feed(drawn);
     let shown = term.shown();
-    let (alt, cursor, saved) = (shown.is_alt(), shown.cursor(), term.saved(false));
-    let main = fux_vt::files::render(&term, false).map(|files| files.styled);
-    let top = alt.then(|| fux_vt::files::render(&term, true).map(|files| files.styled));
-    let said = format!(
-        "alt {alt} at {} {} waits {} pen {:?}; main's saved {} {} {:?}; margins {:?}, autowrap {}, ",
-        cursor.row(),
-        cursor.col(),
-        cursor.waits_to_wrap(),
-        cursor.style(),
-        saved.row(),
-        saved.col(),
-        saved.style(),
-        term.margins(),
-        shown.autowrap(),
-    );
-    let modes = fux_vt::files::modes(&term);
-    format!("{said}{modes}\nmain:\n{main:?}\nalt:\n{top:?}")
+    let rows = fux_vt::files::render(&term, shown.is_alt()).map(|files| files.styled);
+    let (cursor, modes) = (shown.cursor(), fux_vt::files::modes(&term));
+    let at = (cursor.row(), cursor.col(), shown.cursor_shown());
+    format!("alt {} at {at:?}; {modes}\n{rows:?}", shown.is_alt())
 }
 
 /// Waits until each terminal of `others`, after what it had before, is in the state the
@@ -1014,7 +999,7 @@ fn same_state(
 }
 
 #[test]
-fn a_redraw_leaves_each_terminal_as_the_sessions_is_and_its_next_bytes_act_alike() {
+fn each_terminal_attached_shows_the_sessions_screen_and_gets_its_own_back() {
     let host = Host::start("sess-redraw", &[]);
     // On the main screen, text and a cursor in bold that the alternate screen saves; on that,
     // modes, a scroll region, a red pen and a wrap that waits at a row's end. A key: what is
@@ -1030,19 +1015,18 @@ fn a_redraw_leaves_each_terminal_as_the_sessions_is_and_its_next_bytes_act_alike
     );
     let mut one = host.session_with("redraw", &["--", "sh", "-c", script]);
     one.until("the alternate screen", |tty| tty.drew(0, b"ZQ"));
-    // Each terminal attached since is drawn the screen: one as a new terminal is, and one
-    // that is on its alternate screen still, with other text, scroll region and pen (as one
-    // whose backlog was dropped, the program's leaving of it with it).
+    // Each terminal attached since shows what the first does: one as a new terminal is, and
+    // one with a screen, a pen and a scroll region of its own.
     let mut two = host.session("redraw");
     let mut three = host.session("redraw");
-    let away: &[u8] = b"old-main\x1b[?1049hold-alt\x1b[3;5r\x1b[44m";
+    let away: &[u8] = b"old-main\r\n\x1b[3;5r\x1b[44m";
     same_state(
         "the redraw",
         &mut one,
         &mut [(&mut two, b""), (&mut three, away)],
         "ZQ",
     );
-    // What either types is the session's, and the bytes all are shown act alike on each.
+    // What either types is the session's, and each shows what it draws next.
     two.types(b"k");
     same_state(
         "back on the main screen",
@@ -1060,6 +1044,101 @@ fn a_redraw_leaves_each_terminal_as_the_sessions_is_and_its_next_bytes_act_alike
         (one.ends(), two.ends(), three.ends()),
         (Some(0), Some(0), Some(0))
     );
+    // Left, a terminal shows what it had: none of the session's.
+    let left = state(away, &three.drawn);
+    assert!(
+        left.contains("old-main") && !left.contains("back") && left.starts_with("alt false"),
+        "{left}"
+    );
+}
+
+/// What of a terminal is its user's: its scrollback and main screen, which screen is shown, its
+/// colours, the tab stops, each screen's keyboard flags with those pushed beneath (kitty keeps the
+/// alternate screen's for the next program there), and its title with those put aside. (Read by
+/// asking it: the flags are popped and the titles brought back, to be read.)
+fn users(mut term: fux_vt::Term) -> String {
+    let main = fux_vt::files::render(&term, false).map(|files| files.styled);
+    let history = term.take(0).history;
+    let colours: Vec<_> = (0..=255).map(|n| term.palette(n)).collect();
+    let colours = (colours, term.foreground(), term.background());
+    let mut tabs = vec![];
+    term.feed(b"\x1b[H");
+    while tabs.last() != Some(&term.shown().cursor().col()) {
+        tabs.push(term.shown().cursor().col());
+        term.feed(b"\t");
+    }
+    let alt = term.shown().is_alt();
+    let mut flags = vec![];
+    for screen in ["\x1b[?1049l", "\x1b[?1049h"] {
+        term.feed(screen.as_bytes());
+        for _ in 0..3 {
+            flags.push(term.shown().modes().keys);
+            term.feed(b"\x1b[<1u");
+        }
+    }
+    let mut titles = vec![term.title().to_string()];
+    for _ in 0..4 {
+        term.feed(b"\x1b[23t");
+        titles.push(term.title().to_string());
+    }
+    format!(
+        "alt {alt}; {colours:?}\ntabs {tabs:?}, flags {flags:?}, titles {titles:?}\n{history:?}\n{main:?}"
+    )
+}
+
+#[test]
+fn what_is_the_users_of_a_terminal_is_as_it_was_after_a_session_whatever_its_program_did() {
+    let host = Host::start("sess-users", &[]);
+    // The user's terminal: lines scrolled off, colours of its own, two titles put aside, tab
+    // stops of its own, two entries of keyboard flags on each screen, a prompt.
+    let scrolled: String = (0..30).map(|n| format!("line {n}\r\n")).collect();
+    let user = [
+        scrolled.as_str(),
+        "\x1b]4;1;#123456\x07\x1b]10;#aabbcc\x07\x1b]11;#010203\x07",
+        "\x1b]2;first\x07\x1b[22t\x1b]2;second\x07\x1b[22t\x1b]2;mine\x07",
+        "\x1b[3g\x1b[5G\x1bH\x1b[13G\x1bH\x1b[70G\x1bH\r\x1b[>1u\x1b[>5u",
+        "\x1b[?1049h\x1b[>7u\x1b[>9u\x1b[?1049l$ ",
+    ]
+    .concat();
+    let fresh = || {
+        let mut term = fux_vt::Term::new(80, 24);
+        term.feed(user.as_bytes());
+        term
+    };
+    // The program resets the terminal whole, sets and gives back a colour, brings back five
+    // titles, pops nine entries of flags, names the window, and pushes flags of its own.
+    let script = concat!(
+        "printf '\\033c\\033]4;1;#ff0000\\007\\033]104\\007\\033[23t\\033[23t\\033[23t\\033[23t\\033[23t'; ",
+        "printf '\\033[<9u\\033]2;evil\\007\\033]11;#ffffff\\007\\033[>3u\\033[3g\\033[?1000hready'; ",
+        "head -c 1 >/dev/null",
+    );
+    let mut tty = host.session_with("users", &["--", "sh", "-c", script]);
+    tty.until("the program's drawing", |tty| tty.drew(0, b"ready"));
+    // Shown meanwhile: the program's screen, with its flags in koh's entry.
+    let mut shown = fresh();
+    shown.feed(&tty.drawn);
+    assert!(
+        shown.shown().is_alt() && shown.shown().modes().keys == 3,
+        "{:?}",
+        tty.drawn
+    );
+    tty.types(b"\x1d.");
+    assert_eq!(tty.ends(), Some(0));
+    let mut after = fresh();
+    after.feed(&tty.drawn);
+    assert_eq!(
+        users(after),
+        users(fresh()),
+        "{:?}",
+        String::from_utf8_lossy(&tty.drawn)
+    );
+    // And what was said of it: none of the program's own resets, colours, titles or flags.
+    let drawn = String::from_utf8_lossy(&tty.drawn);
+    for never in [
+        "\x1bc", "\x1b]4", "\x1b]104", "\x1b]11", "\x1b[23t", "\x1b[<9u", "evil", "\x1b[3g",
+    ] {
+        assert!(!drawn.contains(never), "{never:?} in {drawn:?}");
+    }
 }
 
 /// A session's socket's first word, as `koh serve` says it (`Hello::Attach`, of 80 by 24), and

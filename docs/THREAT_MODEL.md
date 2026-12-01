@@ -62,8 +62,8 @@ session, list them (`koh sessions`) and read a screen (`koh output`): they are t
   what the program does not take waits in QUIC's window and the pty's buffer, not in koh. What
   the program draws is sent 8 KiB a message as the link takes it, and nothing of it is kept. A
   message that is more than it should be, or one that has bytes after it, ends the stream.
-  A session keeps its screen and no history, and at most 1 MiB not yet taken for each client
-  attached: past that it is dropped, and the client is sent the screen anew in its place. A
+  A session keeps its screen and no history, and for each client attached what it sent it last
+  (a screen's cells, cursor and modes): it is sent what changed since, as it takes it. A
   session's name is one plain word of at most 64 bytes, and names its socket.
 - **Not bounded:** what a command or a program it runs uses.
 - **Allowlist (`clients`).** Every line must be `NAME ID` (plus blank lines and `#` comments).
@@ -86,7 +86,7 @@ session, list them (`koh sessions`) and read a screen (`koh output`): they are t
 A wrong endpoint id, or a host someone else now controls.
 
 - **A terminal from it** (`koh connect`) is what a terminal's output is, and no more (a
-  session's redraw is that too: the server makes it, and may make it what it likes). What
+  session's drawing is that too: the server makes it, and may make it what it likes). What
   the server sends as drawn is written to the user's terminal as it came, 16 KiB a message;
   koh reads none of it but for whether it pushes keyboard flags, and nothing of it is a file,
   a folder, a script or a command on the client. Beside those bytes koh takes one thing from
@@ -113,15 +113,26 @@ A wrong endpoint id, or a host someone else now controls.
     `ssh` to that server or `cat` of a file from it;
   - reach any bug the terminal's parser has.
 
+  That is what a run with no session can do. A session's program reaches none of it: its bytes
+  go to the session's emulator, and what the user's terminal is sent is koh's drawing of that
+  (`fux_vt::Term::frame`), whose every sequence is one of a few (cursor moves, SGR, erasing in
+  a row, text, a link, the input modes, the cursor's shape and showing, keyboard flags assigned
+  to koh's own entry, synchronized output, autowrap off), on the alternate screen behind an
+  entry of keyboard flags koh pushed. Its title, clipboard, images and notices are dropped; it
+  can still show any text anywhere on that screen, ring the bell and make links. (That is what
+  koh's server sends; the client does not check it, so a server that is not koh, or someone
+  else's, can send what it likes, as above.)
+
   koh undoes what a program commonly turns on, in one string (`src/client.rs`, `reset`): what was
   cut is ended (CAN, ST), then the frame, the scroll region, the mouse, marked pastes, the
   focus reports, the keys' modes, the cursor's shape, the pen, a link left open and the
   alternate screen; and the keyboard flags the program pushed and did not pop, on each screen
-  (where it pushed none, none is taken back: they would be the user's shell's). It is written
-  when the link is lost, and at every end of `koh connect` short of `kill -9`. What a server
-  set beyond that list (the title, the colours, the cursor's colour, a character set, flags
-  popped beneath its own, a full reset that takes the scrollback) stays, as it would after
-  ssh, until the user's terminal is set again (`reset`).
+  (where it pushed none, none is taken back: they would be the user's shell's); in a session,
+  koh's own entry, on the alternate screen, and no more. It is written when the link is lost,
+  and at every end of `koh connect` short of `kill -9`. With no session, what a server set
+  beyond that list (the title, the colours, the cursor's colour, a character set, flags popped
+  beneath its own, a full reset that takes the scrollback) stays, as it would after ssh, until
+  the user's terminal is set again (`reset`); in a session it was never sent.
 - **A command's output from it** (`koh exec`) is written to the client's stdout and stderr as
   it came, as ssh writes it: escape sequences included, if those are a terminal.
 - **It learns** what is typed into `koh connect` and reaches it (what was typed while there

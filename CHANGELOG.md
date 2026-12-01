@@ -17,15 +17,17 @@ binary, its tests and the fuzz targets share code, and any release may change it
 
 ### Changed
 
-- A session's redraw (on attach, and for a client more than 1 MiB behind) is `fux-vt`'s
-  `Term::replay`, in place of koh's own: it also tells each screen's keyboard flags, the tab
-  stops, the colours and title the program set, character sets, and a cursor in origin mode, and
-  it resets nothing of the terminal's whole (no RIS, no colours put back): the scrollback you had
-  stays.
+- A session is drawn from its emulator's state, never passed through: a terminal attached is
+  sent the rows, cursor and modes that changed since what it was sent last (`fux-vt`'s
+  `Term::frame`), on the alternate screen, behind a keyboard-flags entry of koh's own; a slow
+  one skips what it had no time for (no 1 MiB backlog, no redraw). Your terminal's title,
+  colours, tab stops, scrollback and the keyboard flags beneath koh's are never touched; images,
+  OSC 52, notices and titles of a session are dropped; the session's emulator answers its
+  program's questions. A client attaching to a session needs this version, as does the server.
 - Leaving no longer brings back a title the terminal had put aside (`CSI 23;2t`: koh puts none
-  aside, so it popped one of the user's) nor resets the cursor's colour (OSC 112). A session's
-  program may change your terminal's title, colours and keyboard flags as if run in it directly,
-  as with ssh; the README now says so (isolation, drawing from the emulator's state, is planned).
+  aside, so it popped one of the user's) nor resets the cursor's colour (OSC 112). With no
+  session, the program may change your terminal's title, colours and keyboard flags as if run
+  in it directly, as with ssh; the README now says so.
 - `koh connect` with no `--session`: what is typed while there is no link is dropped when the
   program is run anew on reconnect, not typed into the fresh run. With `--session NAME` (the same
   program attached to again) it is still typed when the link is back.

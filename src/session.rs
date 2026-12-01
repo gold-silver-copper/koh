@@ -5,9 +5,10 @@
 //! through a Unix socket named by the session, in a folder only its user can enter; the socket
 //! goes when the program ends, and the session with it.
 //!
-//! On each attach the session sends its client a full redraw from the emulator, and then the
-//! program's bytes as they come. A client whose backlog grows past `BACKLOG` has it dropped, and
-//! gets a fresh redraw when it takes more. Any number of clients may be attached at once.
+//! What a client is sent is drawn from the emulator, never the program's own bytes: each client
+//! has what it was last sent (`Frame`), and when it can take more it is sent what differs now
+//! (`Term::frame`), so a slow one skips what it had no time for. The emulator answers the
+//! program's questions. Any number of clients may be attached at once.
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
@@ -19,7 +20,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use fux_vt::Term;
+use fux_vt::{Frame, Term};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -35,10 +36,6 @@ use crate::proto::{
 };
 use crate::server::{Pty, Start, code_of, spawn_pty};
 use crate::{Exit, KohError, Result, is_safe_name};
-
-/// The most bytes a client may be behind by: past that what it has not taken is dropped, and it
-/// is sent a redraw in its place.
-const BACKLOG: usize = 1 << 20;
 
 /// What `koh serve` says first on a session's socket. A session answers each with a `Reply`;
 /// after `Start` and `Attach`, the stream is a terminal's (`ViewOutput` against `ViewInput`).
@@ -346,6 +343,19 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
         master,
         writes: tokio::sync::Mutex::new(writes),
     });
+    // (The emulator's answers are written apart from the reading, which a program that does not
+    // read them would hold up; past 16 waiting, more are dropped.)
+    let (answers, mut answering) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let answerer = tokio::spawn({
+        let shared = shared.clone();
+        async move {
+            while let Some(answer) = answering.recv().await {
+                if shared.writes.lock().await.write_all(&answer).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
     let mut clients = JoinSet::new();
     clients.spawn(client(
         first,
@@ -368,8 +378,12 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
             _ = child.wait() => reads.try_read(&mut piece),
         };
         let Ok(n @ 1..) = read else { break };
-        shared.drawn(piece.get(..n).unwrap_or_default());
+        let answer = shared.drawn(piece.get(..n).unwrap_or_default());
+        if !answer.is_empty() {
+            let _ = answers.try_send(answer);
+        }
     }
+    answerer.abort();
     let code = child.wait().await.map_or(1, code_of);
     let _ = fs::remove_file(path);
     shared.end(code);
@@ -395,10 +409,10 @@ struct State {
     ended: Option<i32>,
 }
 
-/// What a client is to be sent: a redraw, or the bytes since the last it took.
+/// What a client was last sent, and whether the program rang the bell since.
 struct Out {
-    bytes: Vec<u8>,
-    redraw: bool,
+    sent: Frame,
+    bell: bool,
     wake: Arc<Notify>,
 }
 
@@ -407,24 +421,22 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What the program drew: to the emulator, and to each client.
-    fn drawn(&self, bytes: &[u8]) {
+    /// What the program drew, to the emulator, each client woken: its answers to the program.
+    fn drawn(&self, bytes: &[u8]) -> Vec<u8> {
         let mut state = self.lock();
         state.term.feed(bytes);
-        // (What the emulator would answer is dropped: the terminals attached answer themselves.)
-        drop(state.term.take(0));
+        let out = state.term.take(0);
+        let bell = out.notice.is_some_and(|notice| notice.is_empty());
         for out in state.outs.values_mut() {
-            if out.redraw {
-            } else if out.bytes.len() + bytes.len() > BACKLOG {
-                (out.bytes, out.redraw) = (Vec::new(), true);
-            } else {
-                out.bytes.extend_from_slice(bytes);
-            }
+            out.bell |= bell;
             out.wake.notify_one();
         }
+        out.reply
     }
 
-    fn resize(&self, size: ViewSize) {
+    /// The screen made `size`, if it is not, and each client woken; client `id`'s terminal, which
+    /// is that size now, is sent all of it anew.
+    fn resize(&self, id: u64, size: ViewSize) {
         let tty = size.tty();
         let mut state = self.lock();
         let (cols, rows) = (tty.cols.into(), tty.rows.into());
@@ -433,20 +445,29 @@ impl Shared {
             state.term.resize(cols, rows);
             let _ = fuxix::set_winsize(&self.master, tty);
         }
+        for (each, out) in &mut state.outs {
+            if *each == id {
+                out.sent = Frame::default();
+            }
+            out.wake.notify_one();
+        }
     }
 
-    /// A client attached at `size`, which is the screen's from now: it is sent a redraw first.
+    /// A client attached at `size`, which is the screen's from now: it is sent all of it first.
     fn attach(&self, size: ViewSize) -> (u64, Arc<Notify>) {
-        self.resize(size);
-        let mut state = self.lock();
-        let (id, wake) = (state.next, Arc::new(Notify::new()));
-        state.next += 1;
-        let out = Out {
-            bytes: Vec::new(),
-            redraw: true,
-            wake: wake.clone(),
+        let (id, wake) = {
+            let mut state = self.lock();
+            let (id, wake) = (state.next, Arc::new(Notify::new()));
+            state.next += 1;
+            let out = Out {
+                sent: Frame::default(),
+                bell: false,
+                wake: wake.clone(),
+            };
+            state.outs.insert(id, out);
+            (id, wake)
         };
-        state.outs.insert(id, out);
+        self.resize(id, size);
         (id, wake)
     }
 
@@ -457,11 +478,13 @@ impl Shared {
             term, outs, ended, ..
         } = &mut *state;
         match outs.get_mut(&id) {
-            Some(out) if out.redraw => {
-                out.redraw = false;
-                (term.replay(), None)
+            Some(out) => {
+                let mut frame = term.frame(&mut out.sent);
+                if std::mem::take(&mut out.bell) {
+                    frame.push(0x07);
+                }
+                (frame, *ended)
             }
-            Some(out) => (std::mem::take(&mut out.bytes), *ended),
             None => (Vec::new(), Some(1)),
         }
     }
@@ -532,7 +555,7 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
                         break;
                     }
                 }
-                Ok(ViewInput::Resize(size)) => shared.resize(size),
+                Ok(ViewInput::Resize(size)) => shared.resize(id, size),
                 Err(_) => break,
             }
         }

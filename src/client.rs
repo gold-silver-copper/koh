@@ -366,6 +366,7 @@ impl Client {
             }
         };
         let mut console = Console::open(input, output)?;
+        console.framed = opts.session.is_some();
         // Told to end (its terminal closed, as a rule), koh leaves as if its user had.
         let (mut ended, now) = tokio::select! {
             ended = self.session(opts, &mut console) => (ended, false),
@@ -499,7 +500,16 @@ struct Console {
     /// The keyboard's flags that a program pushed and has not popped since the terminal was
     /// last put back: those are popped with the rest, and no more.
     pushed: Pushed,
+    /// A session's: what is drawn is koh's own drawing of its screen (`Term::frame`), on the
+    /// alternate screen, with an entry of koh's own on top of the keyboard's flags (`ENTERING`).
+    framed: bool,
 }
+
+/// What a session is drawn behind: the alternate screen, and an entry of koh's own on top of its
+/// keyboard's flags, which the session's flags are assigned to. Leaving pops that entry, there, and
+/// leaves the alternate screen: what is the user's (the main screen, the scrollback, the flags
+/// beneath) is as it was.
+const ENTERING: &[u8] = b"\x1b[?1049h\x1b[>0u";
 
 /// What puts the terminal back from whatever a program left it in, the program not being there to:
 /// what was cut is ended (a sequence, a string), then what a frame begins is ended and the
@@ -637,6 +647,7 @@ impl Console {
             drawn: false,
             said: false,
             pushed: Pushed::default(),
+            framed: false,
         })
     }
 
@@ -710,13 +721,14 @@ impl Console {
             out,
             drawn,
             pushed,
+            framed,
             ..
         } = self;
         let draws = async {
             loop {
                 match recv_msg::<ViewOutput>(recv, VIEW_FRAME).await {
                     Ok(ViewOutput::Bytes(bytes)) => {
-                        if !hand(out.as_ref(), drawn, pushed, bytes).await {
+                        if !hand(out.as_ref(), drawn, pushed, *framed, bytes).await {
                             return Ok(Some(0));
                         }
                     }
@@ -767,11 +779,13 @@ impl Console {
 
 /// What the program drew, handed to the terminal's writer once it has room for it, and only then
 /// counted as drawn (nothing waits between: what is left before it is handed is not counted).
-/// False if the writer is gone.
+/// A session's (`framed`) comes after `ENTERING`, the first time, whose entry is then what is
+/// pushed. False if the writer is gone.
 async fn hand(
     out: Option<&mpsc::Sender<Vec<u8>>>,
     drawn: &mut bool,
     pushed: &mut Pushed,
+    framed: bool,
     bytes: Vec<u8>,
 ) -> bool {
     let Some(room) = (match out {
@@ -780,8 +794,17 @@ async fn hand(
     }) else {
         return false;
     };
-    *drawn = true;
-    pushed.saw(&bytes);
+    let bytes = match (framed, std::mem::replace(drawn, true)) {
+        (false, _) => {
+            pushed.saw(&bytes);
+            bytes
+        }
+        (true, true) => bytes,
+        (true, false) => {
+            (pushed.alt, pushed.on) = (true, [0, 1]);
+            [ENTERING, &bytes].concat()
+        }
+    };
     room.send(bytes);
     true
 }
@@ -1029,13 +1052,13 @@ mod tests {
         out.send(Vec::new()).await.unwrap();
         let (mut drawn, mut pushed) = (false, Pushed::default());
         let push = || b"\x1b[>1u".to_vec();
-        let handed = hand(Some(&out), &mut drawn, &mut pushed, push());
+        let handed = hand(Some(&out), &mut drawn, &mut pushed, false, push());
         let left = tokio::time::timeout(Duration::from_millis(50), handed).await;
         assert!(left.is_err());
         assert!(!drawn);
         assert_eq!(reset(&pushed), reset(&Pushed::default()));
         written.recv().await.unwrap();
-        assert!(hand(Some(&out), &mut drawn, &mut pushed, push()).await);
+        assert!(hand(Some(&out), &mut drawn, &mut pushed, false, push()).await);
         let popped = String::from_utf8(reset(&pushed)).unwrap();
         assert!(drawn && popped.ends_with("\x1b[<1u"));
     }

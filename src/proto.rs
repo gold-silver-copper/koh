@@ -152,7 +152,8 @@ pub enum ViewInput {
 }
 
 /// What a server sends on a terminal's stream: what the program wrote to its pty, as it wrote
-/// it; and at the end the program's exit code. A stream that ends without `Exit` was cut: the
+/// it (a session's: koh's drawing of its screen, `fux_vt::Term::frame`); and at the end the
+/// program's exit code. A stream that ends without `Exit` was cut: the
 /// client comes again, and runs the program anew.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ViewOutput {

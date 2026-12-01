@@ -23,7 +23,14 @@ binary, its tests and the fuzz targets share code, and any release may change it
   one skips what it had no time for (no 1 MiB backlog, no redraw). Your terminal's title,
   colours, tab stops, scrollback and the keyboard flags beneath koh's are never touched; images,
   OSC 52, notices and titles of a session are dropped; the session's emulator answers its
-  program's questions. A client attaching to a session needs this version, as does the server.
+  program's questions. Each terminal attached is drawn the part of the session it has room for,
+  and blank outside it. While there is no link, the session's screen stays, saying so on its
+  bottom row: nothing is written on your main screen. Leaving puts the terminal back before
+  anything of the session's still to be written, and does not reset your scroll region.
+- **The protocol is `koh/24`**: clients and servers before this do not work with it. A session
+  started by a koh before this one cannot be attached (it says so, and draws nothing); it ends
+  with its program. A session whose program has ended gives each client attached ten seconds
+  (was two) to be sent its last screen and code.
 - Leaving no longer brings back a title the terminal had put aside (`CSI 23;2t`: koh puts none
   aside, so it popped one of the user's) nor resets the cursor's colour (OSC 112). With no
   session, the program may change your terminal's title, colours and keyboard flags as if run

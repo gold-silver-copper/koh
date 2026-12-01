@@ -29,6 +29,7 @@ use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::proto::{
     Connect, MAX_CTRL, Reply, SessionInfo, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, decode,
@@ -38,16 +39,21 @@ use crate::server::{Pty, Start, code_of, spawn_pty};
 use crate::{Exit, KohError, Result, is_safe_name};
 
 /// What `koh serve` says first on a session's socket. A session answers each with a `Reply`;
-/// after `Start` and `Attach`, the stream is a terminal's (`ViewOutput` against `ViewInput`).
+/// after `Start` and `Frames`, the stream is a terminal's (`ViewOutput` against `ViewInput`).
 #[derive(Serialize, Deserialize)]
 enum Hello {
     /// The program to run: the first word on a new session's socket.
     Start(Start),
-    Attach(ViewSize),
+    /// A client attached, as koh 0.20 and before attached one: sent the program's own bytes. No
+    /// longer answered: a `koh serve` of then would hand frames to a client that shows those bytes.
+    Bytes(ViewSize),
     /// The screen's text, a `String`.
     Screen,
     /// How many clients are attached, a `u32`.
     Info,
+    /// A client attached, its terminal of that size: sent koh's drawing of the screen. A session
+    /// started by a koh before this one knows no such word, and ends the connection.
+    Frames(ViewSize),
 }
 
 fn failed(path: &Path, e: std::io::Error) -> KohError {
@@ -243,10 +249,17 @@ pub(crate) async fn connect(
     let size = asked.size;
     let sock = open(
         name,
-        Hello::Attach(size),
+        Hello::Frames(size),
         asked.create.then_some((asked, shell)),
     )
-    .await?;
+    .await
+    .map_err(|e| match e.code {
+        Exit::UNREACHABLE => KohError::failed(format!(
+            "session {name:?} does not answer (one started by an older koh cannot be attached): {}",
+            e.message
+        )),
+        _ => e,
+    })?;
     send_msg(send, &Reply::Ok, MAX_CTRL).await?;
     let (mut from, mut to) = sock.into_split();
     // (The client's end of what it typed is the session's: it ends this client there, and the
@@ -331,20 +344,12 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
         }
     };
     let tty = start.size.tty();
-    let mut term = Term::new(tty.cols.into(), tty.rows.into());
-    term.set_history_max(0);
-    let shared = Arc::new(Shared {
-        state: Mutex::new(State {
-            term,
-            outs: BTreeMap::new(),
-            next: 0,
-            ended: None,
-        }),
-        master,
-        writes: tokio::sync::Mutex::new(writes),
-    });
+    let shared = Shared::new(Term::new(tty.cols.into(), tty.rows.into()), master, writes);
     // (The emulator's answers are written apart from the reading, which a program that does not
-    // read them would hold up; past 16 waiting, more are dropped.)
+    // read them would hold up; past 16 waiting, more are dropped, on purpose: a program that asks
+    // that much and reads nothing is not waited for, as fux-vt drops answers past its own bound.
+    // Answers and typed keys are written by two tasks, so an answer may come after keys typed
+    // later than its question.)
     let (answers, mut answering) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
     let answerer = tokio::spawn({
         let shared = shared.clone();
@@ -359,7 +364,7 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
     let mut clients = JoinSet::new();
     clients.spawn(client(
         first,
-        Some(Hello::Attach(start.size)),
+        Some(Hello::Frames(start.size)),
         shared.clone(),
     ));
     let mut piece = vec![0; 8 << 10];
@@ -388,11 +393,17 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
     let _ = fs::remove_file(path);
     shared.end(code);
     drop(slave);
-    // (Each client has two seconds to be sent the last of it.)
+    // (Its name gone, each client attached has `DRAIN` to be sent the last screen and the code.)
     let sent = async { while clients.join_next().await.is_some() {} };
-    let _ = tokio::time::timeout(Duration::from_secs(2), sent).await;
+    let _ = tokio::time::timeout(DRAIN, sent).await;
     Ok(())
 }
+
+/// How long a session whose program has ended waits for its clients to take the last of it.
+const DRAIN: Duration = Duration::from_secs(10);
+
+/// How often the screen is resized at most: what is asked meanwhile, the last of it, waits.
+const RESIZES: Duration = Duration::from_millis(50);
 
 struct Shared {
     state: Mutex<State>,
@@ -407,16 +418,40 @@ struct State {
     next: u64,
     /// The program's exit code, once it has ended.
     ended: Option<i32>,
+    /// The size last asked for the screen, while it waits; whether it waits for `RESIZES` to
+    /// pass since the screen was last resized, when.
+    asked: Option<ViewSize>,
+    waits: bool,
+    resized: Option<Instant>,
 }
 
-/// What a client was last sent, and whether the program rang the bell since.
+/// What a client was last sent, its terminal's size, and whether the program rang the bell since.
 struct Out {
     sent: Frame,
+    size: ViewSize,
     bell: bool,
     wake: Arc<Notify>,
 }
 
 impl Shared {
+    fn new(mut term: Term, master: fs::File, writes: pipe::Sender) -> Arc<Shared> {
+        term.set_history_max(0);
+        let state = State {
+            term,
+            outs: BTreeMap::new(),
+            next: 0,
+            ended: None,
+            asked: None,
+            waits: false,
+            resized: None,
+        };
+        Arc::new(Shared {
+            state: Mutex::new(state),
+            master,
+            writes: tokio::sync::Mutex::new(writes),
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -426,7 +461,7 @@ impl Shared {
         let mut state = self.lock();
         state.term.feed(bytes);
         let out = state.term.take(0);
-        let bell = out.notice.is_some_and(|notice| notice.is_empty());
+        let bell = out.bell;
         for out in state.outs.values_mut() {
             out.bell |= bell;
             out.wake.notify_one();
@@ -434,33 +469,62 @@ impl Shared {
         out.reply
     }
 
-    /// The screen made `size`, if it is not, and each client woken; client `id`'s terminal, which
-    /// is that size now, is sent all of it anew.
-    fn resize(&self, id: u64, size: ViewSize) {
-        let tty = size.tty();
+    /// Client `id`'s terminal is `size` now, if it was not: it is drawn for that, and the screen
+    /// is made that size (the last asked wins), at most once each `RESIZES`.
+    fn resize(self: &Arc<Self>, id: u64, size: ViewSize) {
         let mut state = self.lock();
+        let Some(out) = state.outs.get_mut(&id).filter(|out| out.size != size) else {
+            return;
+        };
+        out.size = size;
+        out.wake.notify_one();
+        state.asked = Some(size);
+        if std::mem::replace(&mut state.waits, true) {
+            return;
+        }
+        let due = state.resized.map(|resized| resized + RESIZES);
+        let wait = due.map_or(Duration::ZERO, |due| {
+            due.saturating_duration_since(Instant::now())
+        });
+        drop(state);
+        match wait.is_zero() {
+            true => self.resized(),
+            false => {
+                let shared = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    shared.resized();
+                });
+            }
+        }
+    }
+
+    /// The screen made the size last asked for, if it is not, and each client woken.
+    fn resized(&self) {
+        let mut state = self.lock();
+        state.waits = false;
+        let Some(tty) = state.asked.take().map(ViewSize::tty) else {
+            return;
+        };
         let (cols, rows) = (tty.cols.into(), tty.rows.into());
         let shown = state.term.shown();
         if (shown.cols(), shown.rows()) != (cols, rows) {
             state.term.resize(cols, rows);
             let _ = fuxix::set_winsize(&self.master, tty);
-        }
-        for (each, out) in &mut state.outs {
-            if *each == id {
-                out.sent = Frame::default();
-            }
-            out.wake.notify_one();
+            state.resized = Some(Instant::now());
+            state.outs.values().for_each(|out| out.wake.notify_one());
         }
     }
 
     /// A client attached at `size`, which is the screen's from now: it is sent all of it first.
-    fn attach(&self, size: ViewSize) -> (u64, Arc<Notify>) {
+    fn attach(self: &Arc<Self>, size: ViewSize) -> (u64, Arc<Notify>) {
         let (id, wake) = {
             let mut state = self.lock();
             let (id, wake) = (state.next, Arc::new(Notify::new()));
             state.next += 1;
             let out = Out {
                 sent: Frame::default(),
+                size: ViewSize::default(),
                 bell: false,
                 wake: wake.clone(),
             };
@@ -479,7 +543,8 @@ impl Shared {
         } = &mut *state;
         match outs.get_mut(&id) {
             Some(out) => {
-                let mut frame = term.frame(&mut out.sent);
+                let tty = out.size.tty();
+                let mut frame = term.frame(&mut out.sent, (tty.cols.into(), tty.rows.into()));
                 if std::mem::take(&mut out.bell) {
                     frame.push(0x07);
                 }
@@ -508,8 +573,8 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
     };
     let size = match hello {
         // (A session is started once, by the connection it begins with.)
-        Hello::Start(_) => return,
-        Hello::Attach(size) => size,
+        Hello::Start(_) | Hello::Bytes(_) => return,
+        Hello::Frames(size) => size,
         Hello::Screen => {
             let screen = {
                 let state = shared.lock();
@@ -546,14 +611,13 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
             }
         }
     };
+    // (What is typed once the program has ended is dropped: this client is still to be sent the
+    // last of it.)
     let typed = async {
         loop {
             match get(&mut from, VIEW_FRAME).await {
                 Ok(ViewInput::Bytes(bytes)) => {
-                    let mut writes = shared.writes.lock().await;
-                    if writes.write_all(&bytes).await.is_err() {
-                        break;
-                    }
+                    let _ = shared.writes.lock().await.write_all(&bytes).await;
                 }
                 Ok(ViewInput::Resize(size)) => shared.resize(id, size),
                 Err(_) => break,
@@ -588,6 +652,76 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_session_of_an_older_koh_takes_no_attach_of_this_one_and_this_one_none_of_its() {
+        // What koh 0.20 says and reads on a session's socket.
+        #[derive(Serialize, Deserialize)]
+        enum Old {
+            Start(Start),
+            Attach(ViewSize),
+            Screen,
+            Info,
+        }
+        let size = ViewSize {
+            cols: 80,
+            rows: 24,
+            xpixel: 0,
+            ypixel: 0,
+        };
+        let said = |hello: &Hello| encode(hello, MAX_CTRL).unwrap();
+        let old = |hello: &Old| encode(hello, MAX_CTRL).unwrap();
+        assert!(decode::<Old>(&said(&Hello::Frames(size)), MAX_CTRL).is_err());
+        let attach = decode::<Hello>(&old(&Old::Attach(size)), MAX_CTRL);
+        assert!(matches!(attach, Ok(Hello::Bytes(_))));
+        // (What else they say is said alike.)
+        assert_eq!(said(&Hello::Screen), old(&Old::Screen));
+        assert_eq!(said(&Hello::Info), old(&Old::Info));
+    }
+
+    #[tokio::test]
+    async fn a_size_a_terminal_has_already_draws_nothing_anew_and_sizes_are_applied_at_most_so_often()
+     {
+        let (writes, _) = pipe::pipe().unwrap();
+        // (No pty: a pipe's end, which takes no size.)
+        let master = fs::File::from(OwnedFd::from(std::io::pipe().unwrap().1));
+        let shared = Shared::new(Term::new(80, 24), master, writes);
+        let size = |cols, rows| ViewSize {
+            cols,
+            rows,
+            xpixel: 0,
+            ypixel: 0,
+        };
+        let shown = || {
+            let state = shared.lock();
+            (state.term.shown().cols(), state.term.shown().rows())
+        };
+        let (one, _) = shared.attach(size(80, 24));
+        let (two, _) = shared.attach(size(100, 30));
+        tokio::time::sleep(RESIZES * 3).await;
+        assert_eq!(shown(), (100, 30));
+        for id in [one, two] {
+            assert!(!shared.take(id).0.is_empty());
+        }
+        // Each says its size a thousand times as it is: nothing is drawn anew, nothing resized.
+        for _ in 0..1000 {
+            shared.resize(one, size(80, 24));
+            shared.resize(two, size(100, 30));
+        }
+        assert_eq!(shown(), (100, 30));
+        tokio::time::sleep(RESIZES * 3).await;
+        for id in [one, two] {
+            assert!(shared.take(id).0.is_empty());
+        }
+        // A storm of sizes: the screen is resized at once, then once more when `RESIZES` has
+        // passed, to the last.
+        for n in 0..1000 {
+            shared.resize(one, size(50 + n % 7, 20));
+        }
+        assert_eq!(shown(), (50, 20));
+        tokio::time::sleep(RESIZES * 3).await;
+        assert_eq!(shown(), (50 + 999 % 7, 20));
     }
 
     #[test]

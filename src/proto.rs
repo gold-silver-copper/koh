@@ -1,4 +1,4 @@
-//! Wire protocol for koh/23 over iroh QUIC bidirectional streams.
+//! Wire protocol for koh/24 over iroh QUIC bidirectional streams.
 //! Every message is length-prefixed (`u32` big-endian) postcard with strict byte bounds.
 
 use iroh::endpoint::{RecvStream, SendStream};
@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Exit, KohError, Result};
 
-/// ALPN for the `koh/23` wire protocol.
-pub const ALPN: &[u8] = b"koh/23";
+/// ALPN for the `koh/24` wire protocol.
+pub const ALPN: &[u8] = b"koh/24";
 
 pub const MAX_PROOF: usize = 512;
 pub const MAX_CTRL: usize = 1 << 20; // 1 MiB

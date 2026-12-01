@@ -7,7 +7,7 @@ screen.
 
 Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,150 non-test Rust lines in `src/*.rs`, down from ~22,000):
 
-- **Layer 1 — Transport & Auth:** iroh QUIC (`koh/23`) with TLS-bound Ed25519 client proofs,
+- **Layer 1 — Transport & Auth:** iroh QUIC (`koh/24`) with TLS-bound Ed25519 client proofs,
   using `client.key`, `server.key`, `servers` and `clients` in its config dir (`$KOH_CONFIG_DIR`,
   else `$XDG_CONFIG_HOME/koh`, else `~/.config/koh`; the two lists are yours to edit; koh only
   reads them). An allowed key is the server's
@@ -67,21 +67,36 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
     program does, and its socket with it.
   - **Your terminal is yours** in a session. koh draws it on the alternate screen, entered as
     it attaches and left as it leaves, as tmux does; what it sends is cells (text, colours,
-    links), the cursor's place, shape and whether it is shown, and nothing else.
+    links), the cursor's place, shape and whether it is shown, and the modes and bell below.
     - *Kept as they were*: your main screen and scrollback, the window's title and those put
       aside, the colours (palette, foreground, background, the cursor's), the tab stops, the
-      scroll region, the character sets, and the keyboard flags beneath koh's own entry (on
-      each screen). The program's resets, colours, titles and pops change the session's
-      emulator only.
+      scroll region, the character sets (the alternate screen is drawn in ASCII; leaving it
+      brings back the user's, as it brings back the cursor), and the keyboard flags beneath
+      koh's own entry (on each screen). The program's resets, colours, titles and pops change
+      the session's emulator only. While there is no link the session's last screen stays,
+      saying so on its bottom row; nothing is written on your main screen. Assumed of your
+      terminal as koh attaches: no origin mode (DECOM) and no insert mode (IRM), as a shell
+      leaves it; and room for one more keyboard-flags entry on the alternate screen (kitty
+      keeps eight a screen, and drops the oldest for a ninth).
     - *Mirrored while attached*: the program's keyboard flags (kitty's protocol: koh pushes
       one entry of its own as it attaches, assigns the program's to it, and pops exactly it as
       it leaves), mouse reports, marked pastes, focus reports, application cursor keys and
-      keypad, and the cursor's shape and whether it is shown. Leaving turns those off. The
-      bell is passed on.
+      keypad, and the cursor's shape and whether it is shown. Leaving turns those off, and
+      leaves the cursor's shape the terminal's default and autowrap on (koh cannot ask what
+      they were). The bell is passed on.
     - *Dropped*: what the emulator does not draw: images (sixel, kitty's), the clipboard (OSC
       52), notices, the title. A session's output is not in your terminal's own scrollback
       (scroll it in the program, or read it with `koh output`), and what stays on the screen
       when its program ends is gone with the alternate screen.
+    - *Terminals of other sizes* attached at once: the session is the size of the last one
+      attached or resized; each is drawn the part of it that it has room for, and what is
+      outside it is blank.
+    - *Leaving* puts the terminal back first, before any of the session's drawing still to be
+      written; a terminal that takes nothing for now (stopped) is put back once it takes
+      again, then, or within a second of koh being told to end (`TERM`, `HUP`, `INT`). Killed
+      (`kill -9`), koh cannot put it back: `reset` does.
+    - A session started by an older koh cannot be attached by this one (it says so); it
+      ends with its program.
     - *Answered by the session*: what the program asks of its terminal (its kind, the cursor's
       place, the keyboard flags, the size) is answered by the emulator, not by yours. A
       question about a colour the program did not set is answered for palette 16 to 255 as

@@ -88,7 +88,8 @@ A wrong endpoint id, or a host someone else now controls.
 - **A terminal from it** (`koh connect`) is what a terminal's output is, and no more (a
   session's drawing is that too: the server makes it, and may make it what it likes). What
   the server sends as drawn is written to the user's terminal as it came, 16 KiB a message;
-  koh reads none of it but for whether it pushes keyboard flags, and nothing of it is a file,
+  with no session koh reads none of it but for whether it pushes keyboard flags (a session's
+  it does not read at all: the one entry it pops there is its own), and nothing of it is a file,
   a folder, a script or a command on the client. Beside those bytes koh takes one thing from
   the server: the last word, a number, which is the exit code (what is no code of a process
   is 1).
@@ -123,13 +124,17 @@ A wrong endpoint id, or a host someone else now controls.
   koh's server sends; the client does not check it, so a server that is not koh, or someone
   else's, can send what it likes, as above.)
 
-  koh undoes what a program commonly turns on, in one string (`src/client.rs`, `reset`): what was
-  cut is ended (CAN, ST), then the frame, the scroll region, the mouse, marked pastes, the
-  focus reports, the keys' modes, the cursor's shape, the pen, a link left open and the
-  alternate screen; and the keyboard flags the program pushed and did not pop, on each screen
-  (where it pushed none, none is taken back: they would be the user's shell's); in a session,
-  koh's own entry, on the alternate screen, and no more. It is written when the link is lost,
-  and at every end of `koh connect` short of `kill -9`. With no session, what a server set
+  koh undoes what a program commonly turns on, in one string (`src/client.rs`,
+  `write_terminal`), from what was written to the terminal (not what was handed to be): what was
+  cut is ended (CAN, ST), then the frame, the scroll region (with no session only: a session
+  never sets one), the mouse, marked pastes, the focus reports, the keys' modes, the cursor's
+  shape, the pen, a link left open and the alternate screen; and the keyboard flags the program
+  pushed and did not pop, on each screen (where it pushed none, none is taken back: they would
+  be the user's shell's); in a session, koh's own entry, on the alternate screen, and no more,
+  before any of the drawing still to be written. It is written at every end of `koh connect`
+  short of `kill -9` (a terminal that takes nothing then is given a second once koh is told to
+  end), and with no session when the link is lost; a session's screen stays while there is no
+  link, its modes off. With no session, what a server set
   beyond that list (the title, the colours, the cursor's colour, a character set, flags popped
   beneath its own, a full reset that takes the scrollback) stays, as it would after ssh, until
   the user's terminal is set again (`reset`); in a session it was never sent.

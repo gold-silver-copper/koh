@@ -47,6 +47,12 @@ binary, its tests and the fuzz targets share code, and any release may change it
   wins: edit its line, do not append a second. In `clients` every valid line allows its ID: to
   stop allowing a key, delete its line.
 
+### Fixed
+
+- A session no longer loses what its program wrote last as it ended (on Linux, under load): it
+  reads the pty until it is closed. If what the program started keeps it open, the session ends
+  once nothing has come for a second after the program's end, or once 1 MiB more was read.
+
 ## [0.20.0] — 2026-11-29
 
 The protocol is new (`koh/23`): clients and servers before this do not work with it.

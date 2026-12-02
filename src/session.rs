@@ -344,6 +344,9 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
             return Err(e);
         }
     };
+    // (Kept while the program lives, so the pty is closed only once it has ended and all it
+    // started let it go: reading then says so, after the last of what they wrote.)
+    let mut slave = Some(slave);
     let tty = start.size.tty();
     let shared = Shared::new(Term::new(tty.cols.into(), tty.rows.into()), master, writes);
     // (The emulator's answers are written apart from the reading, which a program that does not
@@ -367,6 +370,9 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
         shared.clone(),
     ));
     let mut piece = vec![0; 8 << 10];
+    // (Once the program has ended: how much more of the pty is read at most, and until when it
+    // is waited for.)
+    let mut last = None;
     loop {
         let read = tokio::select! {
             biased;
@@ -378,25 +384,45 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
             }
             Some(_) = clients.join_next() => continue,
             read = reads.read(&mut piece) => read,
-            // (Once the program has ended, what it drew last is all there to be read.)
-            _ = child.wait() => reads.try_read(&mut piece),
+            _ = child.wait(), if last.is_none() => {
+                drop(slave.take());
+                last = Some((LAST_BYTES, Instant::now() + LAST));
+                continue;
+            }
+            // (Only when there is nothing to read.)
+            () = tokio::time::sleep_until(last.map_or_else(Instant::now, |(_, t)| t)), if last.is_some() => {
+                break;
+            }
         };
         let Ok(n @ 1..) = read else { break };
         let answer = shared.drawn(piece.get(..n).unwrap_or_default());
         if !answer.is_empty() {
             let _ = answers.try_send(answer);
         }
+        if let Some((left, _)) = &mut last {
+            *left = left.saturating_sub(n);
+            if *left == 0 {
+                break;
+            }
+        }
     }
     answerer.abort();
     let code = child.wait().await.map_or(1, code_of);
     let _ = fs::remove_file(path);
     shared.end(code);
-    drop(slave);
     // (Its name gone, each client attached has `DRAIN` to be sent the last screen and the code.)
     let sent = async { while clients.join_next().await.is_some() {} };
     let _ = tokio::time::timeout(DRAIN, sent).await;
     Ok(())
 }
+
+/// How long after its program has ended a session waits on its pty while there is nothing to
+/// read, and how much more it reads of it at most. It reads until the pty is closed, which comes
+/// once what the program wrote has been read (on Linux, a little after it ends), unless what the
+/// program started keeps it open. What the program wrote and was not read is at most what a
+/// pty holds, far less than `LAST_BYTES`.
+const LAST: Duration = Duration::from_secs(1);
+const LAST_BYTES: usize = 1 << 20;
 
 /// How long a session whose program has ended waits for its clients to take the last of it.
 const DRAIN: Duration = Duration::from_secs(10);
@@ -841,5 +867,72 @@ mod tests {
             .unwrap();
         assert_eq!(begun, Err(Exit::BUSY));
         assert!(path.exists());
+    }
+
+    /// What a session at `path` running `script` sends its first client: the program's code, and
+    /// the text of its last screen.
+    async fn ended(path: &Path, script: &str) -> (i32, String) {
+        let listener = UnixListener::bind(path).unwrap();
+        let mut sock = UnixStream::connect(path).await.unwrap();
+        let asked = Connect {
+            size: size(80, 24),
+            term: String::new(),
+            argv: ["sh", "-c", script].map(String::from).into(),
+            cwd: None,
+            session: None,
+            create: true,
+        };
+        let start = Start::of(asked, "/bin/sh").unwrap();
+        put(&mut sock, &Hello::Start(start), MAX_CTRL)
+            .await
+            .unwrap();
+        let held = tokio::spawn({
+            let path = path.to_path_buf();
+            async move { run(&listener, &path).await }
+        });
+        let reply = get::<Reply>(&mut sock, MAX_CTRL).await.unwrap();
+        reply.into_result().unwrap();
+        let mut term = Term::new(80, 24);
+        let code = loop {
+            match get(&mut sock, VIEW_FRAME).await.unwrap() {
+                ViewOutput::Bytes(bytes) => term.feed(&bytes),
+                ViewOutput::Exit(code) => break code,
+            }
+        };
+        held.await.unwrap().unwrap();
+        (code, fux_vt::files::render(&term, false).unwrap().screen)
+    }
+
+    #[tokio::test]
+    async fn what_a_program_writes_as_it_ends_is_its_sessions_last_screen() {
+        // A program that writes its last screen and ends at once: each time, its client is sent
+        // all of it, then its code.
+        let scratch = Scratch::new("last");
+        let path = scratch.0.join("s");
+        let mut lost = 0;
+        for _ in 0..200 {
+            let (code, screen) = ended(&path, "printf the-last-screen; exit 3").await;
+            assert_eq!(code, 3);
+            lost += usize::from(!screen.starts_with("the-last-screen"));
+        }
+        assert_eq!(lost, 0, "of 200 last screens");
+        // One that leaves the pty open in what it started: its session ends within `LAST` of it,
+        // its last screen sent.
+        let script = "trap '' HUP; sleep 5 & printf the-last-screen; exit 3";
+        let begun = Instant::now();
+        let (code, screen) = ended(&path, script).await;
+        let took = begun.elapsed();
+        assert!(
+            took >= LAST && took < LAST + Duration::from_secs(2),
+            "{took:?}"
+        );
+        assert!(
+            code == 3 && screen.starts_with("the-last-screen"),
+            "{code} {screen:?}"
+        );
+        // And one that leaves what floods the pty: it ends too, once `LAST_BYTES` more is read.
+        let script = "trap '' HUP; yes & printf the-last-screen; exit 3";
+        let flooded = tokio::time::timeout(Duration::from_secs(60), ended(&path, script));
+        assert_eq!(flooded.await.map(|(code, _)| code).ok(), Some(3));
     }
 }

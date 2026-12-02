@@ -35,7 +35,7 @@ use crate::proto::{
     Connect, MAX_CTRL, Reply, SessionInfo, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, decode,
     encode, send_msg,
 };
-use crate::server::{Pty, Start, code_of, spawn_pty};
+use crate::server::{Output, Pty, Start, code_of, spawn_pty};
 use crate::{Exit, KohError, Result, is_safe_name};
 
 /// What `koh serve` says first on a session's socket. A session answers each with a `Reply`;
@@ -318,14 +318,14 @@ pub async fn hold(name: &str) -> Result<()> {
             "koh hold is koh serve's: no session's socket",
         ));
     };
-    let held = run(&listener, &path).await;
+    let held = run(listener, &path).await;
     if held.is_err() {
         let _ = fs::remove_file(&path);
     }
     held
 }
 
-async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
+async fn run(listener: UnixListener, path: &Path) -> Result<()> {
     let lost = |e: std::io::Error| KohError::failed(format!("a session's socket: {e}"));
     let (mut first, _) = listener.accept().await.map_err(lost)?;
     let Hello::Start(start) = get(&mut first, MAX_CTRL).await? else {
@@ -335,7 +335,7 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
         mut child,
         master,
         slave,
-        mut reads,
+        reads,
         writes,
     } = match spawn_pty(&start) {
         Ok(pty) => pty,
@@ -344,9 +344,7 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
             return Err(e);
         }
     };
-    // (Kept while the program lives, so the pty is closed only once it has ended and all it
-    // started let it go: reading then says so, after the last of what they wrote.)
-    let mut slave = Some(slave);
+    let mut output = Output::new(reads, slave);
     let tty = start.size.tty();
     let shared = Shared::new(Term::new(tty.cols.into(), tty.rows.into()), master, writes);
     // (The emulator's answers are written apart from the reading, which a program that does not
@@ -363,66 +361,52 @@ async fn run(listener: &UnixListener, path: &Path) -> Result<()> {
             }
         }
     });
-    let mut clients = JoinSet::new();
-    clients.spawn(client(
-        first,
-        Some(Hello::Frames(start.size)),
-        shared.clone(),
-    ));
-    let mut piece = vec![0; 8 << 10];
-    // (Once the program has ended: how much more of the pty is read at most, and until when it
-    // is waited for.)
-    let mut last = None;
-    loop {
-        let read = tokio::select! {
-            biased;
-            accepted = listener.accept() => {
-                if let Ok((sock, _)) = accepted {
-                    clients.spawn(client(sock, None, shared.clone()));
+    // (Clients are taken and let go in a task of their own: however many come, the reading of
+    // the program, its end and the bounds after it never wait on them. Stopped, it gives back
+    // the clients attached, and lets the socket go.)
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let taking = tokio::spawn({
+        let shared = shared.clone();
+        async move {
+            let mut clients = JoinSet::new();
+            clients.spawn(client(
+                first,
+                Some(Hello::Frames(start.size)),
+                shared.clone(),
+            ));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => return clients,
+                    accepted = listener.accept() => {
+                        if let Ok((sock, _)) = accepted {
+                            clients.spawn(client(sock, None, shared.clone()));
+                        }
+                    }
+                    Some(_) = clients.join_next() => {}
                 }
-                continue;
             }
-            Some(_) = clients.join_next() => continue,
-            read = reads.read(&mut piece) => read,
-            _ = child.wait(), if last.is_none() => {
-                drop(slave.take());
-                last = Some((LAST_BYTES, Instant::now() + LAST));
-                continue;
-            }
-            // (Only when there is nothing to read.)
-            () = tokio::time::sleep_until(last.map_or_else(Instant::now, |(_, t)| t)), if last.is_some() => {
-                break;
-            }
-        };
-        let Ok(n @ 1..) = read else { break };
+        }
+    });
+    let mut piece = vec![0; 8 << 10];
+    while let Some(n) = output.next(child.wait(), &mut piece).await {
         let answer = shared.drawn(piece.get(..n).unwrap_or_default());
         if !answer.is_empty() {
             let _ = answers.try_send(answer);
-        }
-        if let Some((left, _)) = &mut last {
-            *left = left.saturating_sub(n);
-            if *left == 0 {
-                break;
-            }
         }
     }
     answerer.abort();
     let code = child.wait().await.map_or(1, code_of);
     let _ = fs::remove_file(path);
     shared.end(code);
+    let _ = stop.send(());
     // (Its name gone, each client attached has `DRAIN` to be sent the last screen and the code.)
-    let sent = async { while clients.join_next().await.is_some() {} };
-    let _ = tokio::time::timeout(DRAIN, sent).await;
+    if let Ok(mut clients) = taking.await {
+        let sent = async { while clients.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(DRAIN, sent).await;
+    }
     Ok(())
 }
-
-/// How long after its program has ended a session waits on its pty while there is nothing to
-/// read, and how much more it reads of it at most. It reads until the pty is closed, which comes
-/// once what the program wrote has been read (on Linux, a little after it ends), unless what the
-/// program started keeps it open. What the program wrote and was not read is at most what a
-/// pty holds, far less than `LAST_BYTES`.
-const LAST: Duration = Duration::from_secs(1);
-const LAST_BYTES: usize = 1 << 20;
 
 /// How long a session whose program has ended waits for its clients to take the last of it.
 const DRAIN: Duration = Duration::from_secs(10);
@@ -669,6 +653,7 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::LAST;
     use std::io::{Read as _, Write as _};
 
     /// A new folder of the temporary folder's, short enough for sockets; gone when dropped.
@@ -870,8 +855,8 @@ mod tests {
     }
 
     /// What a session at `path` running `script` sends its first client: the program's code, and
-    /// the text of its last screen.
-    async fn ended(path: &Path, script: &str) -> (i32, String) {
+    /// the text of its last screen. `begun` is called once it has said yes.
+    async fn ended(path: &Path, script: &str, begun: impl FnOnce()) -> (i32, String) {
         let listener = UnixListener::bind(path).unwrap();
         let mut sock = UnixStream::connect(path).await.unwrap();
         let asked = Connect {
@@ -888,10 +873,11 @@ mod tests {
             .unwrap();
         let held = tokio::spawn({
             let path = path.to_path_buf();
-            async move { run(&listener, &path).await }
+            async move { run(listener, &path).await }
         });
         let reply = get::<Reply>(&mut sock, MAX_CTRL).await.unwrap();
         reply.into_result().unwrap();
+        begun();
         let mut term = Term::new(80, 24);
         let code = loop {
             match get(&mut sock, VIEW_FRAME).await.unwrap() {
@@ -909,30 +895,66 @@ mod tests {
         // all of it, then its code.
         let scratch = Scratch::new("last");
         let path = scratch.0.join("s");
-        let mut lost = 0;
-        for _ in 0..200 {
-            let (code, screen) = ended(&path, "printf the-last-screen; exit 3").await;
-            assert_eq!(code, 3);
-            lost += usize::from(!screen.starts_with("the-last-screen"));
-        }
-        assert_eq!(lost, 0, "of 200 last screens");
-        // One that leaves the pty open in what it started: its session ends within `LAST` of it,
-        // its last screen sent. (On Linux only is it left open: macOS revokes a terminal whose
-        // session's leader, the program, has ended.)
-        let script = "trap '' HUP; sleep 5 & printf the-last-screen; exit 3";
+        let runs = async {
+            let mut lost = 0;
+            for _ in 0..RUNS {
+                let (code, screen) = ended(&path, "printf the-last-screen; exit 3", || {}).await;
+                assert_eq!(code, 3);
+                lost += usize::from(!screen.starts_with("the-last-screen"));
+            }
+            lost
+        };
+        let lost = tokio::time::timeout(Duration::from_secs(120), runs).await;
+        assert_eq!(lost.ok(), Some(0), "of {RUNS} last screens");
+        // One that leaves the pty open in what it started, which writes nothing, while a client
+        // connects to the session over and over: it ends, its last screen sent. (On Linux the pty
+        // stays open, and the deadline ends it.)
+        let group = scratch.0.join("group");
+        let group = group.to_str().unwrap();
+        let held = format!("echo $$ > '{group}'; trap '' HUP; sleep 30 &");
+        let script = format!("{held} printf the-last-screen; exit 3");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut knocks = None;
+        let knock = || {
+            let (path, done) = (path.clone(), done.clone());
+            knocks = Some(std::thread::spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    drop(std::os::unix::net::UnixStream::connect(&path));
+                }
+            }));
+        };
         let begun = Instant::now();
-        let (code, screen) = ended(&path, script).await;
+        let quiet = tokio::time::timeout(Duration::from_secs(10), ended(&path, &script, knock));
+        let quiet = quiet.await;
         let took = begun.elapsed();
-        assert!(took < LAST + Duration::from_secs(2), "{took:?}");
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        knocks.expect("the session said yes").join().unwrap();
+        let killed = |group: &str| {
+            let mut pid = String::new();
+            fuxix::open_regular(group)
+                .unwrap()
+                .read_to_string(&mut pid)
+                .unwrap();
+            let pid: i32 = pid.trim().parse().unwrap();
+            fuxix::signal_to(-pid, 9).unwrap();
+        };
+        killed(group);
+        let (code, screen) = quiet.expect("a session ended within 10 s of its program");
         #[cfg(target_os = "linux")]
         assert!(took >= LAST, "{took:?}");
         assert!(
             code == 3 && screen.starts_with("the-last-screen"),
             "{code} {screen:?}"
         );
-        // And one that leaves what floods the pty: it ends too, once `LAST_BYTES` more is read.
-        let script = "trap '' HUP; yes & printf the-last-screen; exit 3";
-        let flooded = tokio::time::timeout(Duration::from_secs(60), ended(&path, script));
-        assert_eq!(flooded.await.map(|(code, _)| code).ok(), Some(3));
+        // And one that leaves what floods the pty: it ends too.
+        let script =
+            format!("echo $$ > '{group}'; trap '' HUP; yes & printf the-last-screen; exit 3");
+        let flooded =
+            tokio::time::timeout(Duration::from_secs(60), ended(&path, &script, || {})).await;
+        killed(group);
+        assert_eq!(flooded.map(|(code, _)| code).ok(), Some(3));
     }
+
+    /// How many times a program that ends at once is run in a session.
+    const RUNS: usize = 200;
 }

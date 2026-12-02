@@ -6,18 +6,20 @@ use std::net::SocketAddr;
 use std::os::fd::AsFd as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, ReadBuf};
 use tokio::net::unix::pipe;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, Sleep, timeout_at};
 
 use crate::keys::{
     Role, expand_home, hold_for_serving, home_dir, load_clients, load_or_create_key,
@@ -495,6 +497,88 @@ pub(crate) struct Pty {
     pub writes: pipe::Sender,
 }
 
+/// How long after its program's end a pty is waited on at most, and how much more of it is read
+/// at most: see `Output`.
+pub(crate) const LAST: Duration = Duration::from_secs(1);
+const LAST_BYTES: usize = 1 << 20;
+
+/// What a program on a pty writes, read from the pty's end here: as it comes while the program
+/// lives; once it has ended, until the first of
+/// - the pty is closed (EOF or EIO), as it is once all the program wrote has been read and
+///   nothing it started still holds the pty;
+/// - `LAST_BYTES` more were read;
+/// - `LAST` has passed since the end was seen (a fixed deadline), and a read would wait: what
+///   is ready then is still read.
+///
+/// What the program wrote and was not read is at most what a pty holds, far less than
+/// `LAST_BYTES`.
+pub(crate) struct Output<R> {
+    reads: R,
+    /// The program's end of the pty, kept while it lives: a program that closes its own does
+    /// not close the pty, and what it has not read of it can be seen.
+    slave: Option<std::fs::File>,
+    /// Once the program has ended: how much more is read at most, and until when reads are
+    /// waited for (`None` once it has passed).
+    last: Option<(usize, Option<Pin<Box<Sleep>>>)>,
+}
+
+impl<R: AsyncRead + Unpin> Output<R> {
+    pub(crate) fn new(reads: R, slave: std::fs::File) -> Self {
+        let (slave, last) = (Some(slave), None);
+        Self { reads, slave, last }
+    }
+
+    /// The next piece of what the program wrote, read into `piece` (its length), `ended` being
+    /// its end; `None` once there is no more.
+    pub(crate) async fn next<T>(
+        &mut self,
+        ended: impl Future<Output = T>,
+        piece: &mut [u8],
+    ) -> Option<usize> {
+        let mut ended = pin!(ended);
+        loop {
+            let Some((left, until)) = &mut self.last else {
+                // (Its end first: a program whose output never stops is still seen to end.)
+                tokio::select! {
+                    biased;
+                    _ = &mut ended => {}
+                    read = self.reads.read(piece) => return read.ok().filter(|&n| n > 0),
+                }
+                self.slave = None;
+                self.last = Some((LAST_BYTES, Some(Box::pin(tokio::time::sleep(LAST)))));
+                continue;
+            };
+            let room = (*left).min(piece.len());
+            let piece = piece.get_mut(..room).filter(|piece| !piece.is_empty())?;
+            let read = match until {
+                Some(due) => tokio::select! {
+                    biased;
+                    () = due.as_mut() => None,
+                    read = self.reads.read(piece) => Some(read),
+                },
+                // (Past the deadline: only what is ready, however long the task has run.)
+                None => {
+                    let mut buf = ReadBuf::new(piece);
+                    let ready = std::future::poll_fn(|cx| {
+                        Poll::Ready(Pin::new(&mut self.reads).poll_read(cx, &mut buf))
+                    });
+                    match tokio::task::unconstrained(ready).await {
+                        Poll::Ready(read) => Some(read.map(|()| buf.filled().len())),
+                        Poll::Pending => return None,
+                    }
+                }
+            };
+            let Some(read) = read else {
+                *until = None;
+                continue;
+            };
+            let n = read.ok().filter(|&n| n > 0)?;
+            *left = left.saturating_sub(n);
+            return Some(n);
+        }
+    }
+}
+
 /// Starts the program on a pty of its own, leading a session whose controlling terminal the
 /// pty is.
 pub(crate) fn spawn_pty(start: &Start) -> Result<Pty> {
@@ -635,4 +719,70 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
 
 fn pty_error(e: std::io::Error) -> KohError {
     KohError::failed(format!("a pty: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pty's end, for a test: `bytes` ready to read from `at` on, and then nothing, ever; or,
+    /// `flood`, always more, never waited for.
+    struct Fake {
+        at: Instant,
+        bytes: Vec<u8>,
+        flood: bool,
+    }
+
+    impl AsyncRead for Fake {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.flood {
+                buf.put_slice(&vec![b'y'; buf.remaining()]);
+            } else if Instant::now() < self.at || self.bytes.is_empty() {
+                // (Woken by the test's clock, which is the only thing that changes this.)
+                return Poll::Pending;
+            } else {
+                let n = self.bytes.len().min(buf.remaining());
+                buf.put_slice(&self.bytes.drain(..n).collect::<Vec<_>>());
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn output(at: Instant, bytes: &[u8], flood: bool) -> Output<Fake> {
+        let bytes = bytes.to_vec();
+        let slave = std::fs::File::from(std::os::fd::OwnedFd::from(std::io::pipe().unwrap().1));
+        Output::new(Fake { at, bytes, flood }, slave)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_pty_is_waited_on_until_its_programs_end_and_a_second_and_what_is_ready_then_read()
+     {
+        // A pty that has nothing until the deadline, and then its last word: that is read, and
+        // then the reading ends, at the deadline.
+        let end = Instant::now();
+        let mut output = output(end + LAST, b"last", false);
+        let mut piece = [0; 64];
+        assert_eq!(output.next(async {}, &mut piece).await, Some(4));
+        assert_eq!(&piece[..4], b"last");
+        assert_eq!(output.next(async {}, &mut piece).await, None);
+        assert_eq!(end.elapsed(), LAST);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pty_that_is_always_ready_is_read_until_its_programs_end_and_last_bytes_more() {
+        // Its program has ended, and the pty is never without more: its end is still seen, and
+        // the reading ends once `LAST_BYTES` more were read.
+        let mut output = output(Instant::now(), b"", true);
+        let mut piece = vec![0; 8 << 10];
+        let mut read = 0;
+        while let Some(n) = output.next(async {}, &mut piece).await {
+            read += n;
+            assert!(read <= LAST_BYTES, "read on past the program's end");
+        }
+        assert_eq!(read, LAST_BYTES);
+    }
 }

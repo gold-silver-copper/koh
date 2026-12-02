@@ -50,8 +50,11 @@ binary, its tests and the fuzz targets share code, and any release may change it
 ### Fixed
 
 - A session no longer loses what its program wrote last as it ended (on Linux, under load): it
-  reads the pty until it is closed. If what the program started keeps it open, the session ends
-  once nothing has come for a second after the program's end, or once 1 MiB more was read.
+  reads the pty until it is closed. If what the program started keeps it open, the session stops
+  reading at the first of: 1 MiB more read since the program's end; or, one second after the end
+  (a fixed deadline, not reset by output), the first read that would wait. A program whose
+  output never stops is still seen to end, and many clients connecting at once hold up neither
+  the reading nor the deadline.
 
 ## [0.20.0] — 2026-11-29
 

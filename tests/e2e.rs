@@ -1380,7 +1380,7 @@ fn a_terminal_that_stops_taking_a_sessions_drawing_is_put_back_once_it_takes_aga
     let fresh = || fed(b"line\r\n\x1b[3;20r\x1b[20;1H\x1b[>1u$ ");
     // (Every cell of another colour than the one before it: a screen of it is many bytes. Told
     // to, it draws its last screen and ends.)
-    let draws = r"echo $$ > $0; trap 'printf \\033[2J\\033[HLAST-SCREEN; exit 3' USR1; while :; do printf '\033[31mfl\033[32moo\033[33md-\033[34mof\033[35m-l\033[36min\033[37mes'; done";
+    let draws = r"echo $$ > $0; trap 'printf '\''\033[2J\033[HLAST-SCREEN'\''; exit 3' USR1; while :; do printf '\033[31mfl\033[32moo\033[33md-\033[34mof\033[35m-l\033[36min\033[37mes'; done";
     // A terminal stopped in the middle of the drawing (nobody reads it), and koh told to end, or
     // left, or the program ends: once the terminal takes again (or at once, if it has room for
     // that), it is put back, the program's last screen shown first, and what was the user's is as

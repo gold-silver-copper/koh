@@ -1533,6 +1533,59 @@ fn what_a_program_writes_as_it_ends_reaches_koh_connect_with_no_session() {
     assert_eq!(lost, 0, "of {runs} last words");
 }
 
+#[test]
+fn typing_as_a_program_ends_cuts_neither_its_last_output_nor_its_code_with_no_session() {
+    // A program that writes 200 KiB and ends, to a client that reads it slowly over koh
+    // connect's narrow window and types a key for each piece it is sent: what it types once the
+    // program has ended finds no pty, and it is still sent all of it, then the code.
+    let host = Host::start("connect-typed", &[]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (runs, all) = (10, 200 << 10);
+    runtime.block_on(async {
+        let opts = koh::client::DialOptions {
+            key_file: Some(host.tmp.0.join("cli_cfg").join("client.key")),
+            direct: Some(host.addr().parse().unwrap()),
+            relay: None,
+        };
+        let client = Client::connect_view(&host.id, &opts).await.unwrap();
+        let script = format!("stty -echo; head -c {all} /dev/zero | tr '\\0' x; exit 3");
+        let asks = Request::Connect(Connect {
+            size: ViewSize {
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+            },
+            term: String::new(),
+            argv: sh(&script),
+            cwd: None,
+            session: None,
+            create: false,
+        });
+        let each = || async {
+            let (mut send, mut recv) = client.request(&asks).await.unwrap();
+            let mut drawn = 0;
+            loop {
+                match recv_msg::<ViewOutput>(&mut recv, VIEW_FRAME).await {
+                    Ok(ViewOutput::Bytes(bytes)) => {
+                        drawn += bytes.iter().filter(|&&b| b == b'x').count();
+                        let key = ViewInput::Bytes(b"k".to_vec());
+                        let _ = send_msg(&mut send, &key, VIEW_FRAME).await;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Ok(ViewOutput::Exit(code)) => break (Some(code), drawn),
+                    Err(_) => break (None, drawn),
+                }
+            }
+        };
+        for _ in 0..runs {
+            let each = tokio::time::timeout(Duration::from_secs(30), each()).await;
+            let ended = each.expect("a program's end reached its client within 30 s");
+            assert_eq!(ended, (Some(3), all));
+        }
+    });
+}
+
 /// A program that takes what is typed as it is typed, into the file `out`: it says READY once
 /// its terminal is raw, and then reads.
 fn reads_into(out: &Path) -> Vec<String> {

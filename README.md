@@ -30,7 +30,9 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
     login shell: `--shell`, else `$SHELL`, else `/bin/sh`) on a pty of the server's, of your
     terminal's size and with your `TERM`, and relays it, as ssh does: what it draws is written
     to your terminal as it comes, and what you type is typed into it. It ends with its program,
-    with its status (128 + N if signal N ended it).
+    with its status (128 + N if signal N ended it), and all it wrote: if what it started keeps
+    the pty open, koh reads on for a second after its end (1 MiB at most), and what the kernel
+    hands koh later than that is lost, as koh cannot tell a held pty from a late one.
   - **With no session, your terminal is the program's, as with ssh.** Its bytes reach your
     terminal unfiltered, so it can change what is your terminal's as if run in it directly:
     the window's title, the colours (palette, foreground, background, the cursor's), the

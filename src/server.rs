@@ -1,7 +1,7 @@
 //! `koh serve`: QUIC listener, TLS-bound client auth,
 //! raw exec, and programs on a pty for `koh connect`.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::os::fd::AsFd as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
@@ -10,12 +10,11 @@ use std::pin::{Pin, pin};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
 use std::time::Duration;
 
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::unix::pipe;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -505,25 +504,47 @@ const LAST_BYTES: usize = 1 << 20;
 /// - the pty is closed (EOF or EIO), as it is once all the program wrote has been read and
 ///   nothing it started still holds the pty;
 /// - `LAST_BYTES` more were read;
-/// - `LAST` has passed since the end was seen (a fixed deadline), and a read would wait: what
-///   is ready then is still read.
+/// - `LAST` has passed since the end was seen (a fixed deadline), and the pty holds nothing
+///   now: what it holds then is still read, as `read(2)` has it, not as tokio last saw it.
 ///
 /// What the program wrote and was not read is at most what a pty holds, far less than
-/// `LAST_BYTES`.
+/// `LAST_BYTES`. What the kernel hands the pty's end here later than `LAST` after the end,
+/// while something may still hold the pty, is not read: a pty that is held and one that is
+/// late look the same.
 pub(crate) struct Output<R> {
     reads: R,
     /// The program's end of the pty, kept while it lives: a program that closes its own does
     /// not close the pty, and what it has not read of it can be seen.
     slave: Option<std::fs::File>,
+    /// When the program's end was seen here, once it was.
+    ended: Option<Instant>,
     /// Once the program has ended: how much more is read at most, and until when reads are
     /// waited for (`None` once it has passed).
     last: Option<(usize, Option<Pin<Box<Sleep>>>)>,
 }
 
-impl<R: AsyncRead + Unpin> Output<R> {
+/// A pty's end that is read here: as tokio has it ready, and as the kernel has it now.
+pub(crate) trait Reads: AsyncRead + Unpin {
+    /// A read that does not wait, of what the kernel holds now, whatever tokio last saw.
+    fn read_now(&mut self, piece: &mut [u8]) -> std::io::Result<usize>;
+}
+
+impl Reads for pipe::Receiver {
+    fn read_now(&mut self, piece: &mut [u8]) -> std::io::Result<usize> {
+        // (The same open pty, which does not wait: see `spawn_pty`.)
+        std::fs::File::from(self.as_fd().try_clone_to_owned()?).read(piece)
+    }
+}
+
+impl<R: Reads> Output<R> {
     pub(crate) fn new(reads: R, slave: std::fs::File) -> Self {
-        let (slave, last) = (Some(slave), None);
-        Self { reads, slave, last }
+        let (slave, ended, last) = (Some(slave), None, None);
+        Self {
+            reads,
+            slave,
+            ended,
+            last,
+        }
     }
 
     /// The program's end of the pty, while the program lives.
@@ -548,7 +569,9 @@ impl<R: AsyncRead + Unpin> Output<R> {
                     read = self.reads.read(piece) => return read.ok().filter(|&n| n > 0),
                 }
                 self.slave = None;
-                self.last = Some((LAST_BYTES, Some(Box::pin(tokio::time::sleep(LAST)))));
+                let at = *self.ended.insert(Instant::now());
+                let due = Box::pin(tokio::time::sleep_until(at + LAST));
+                self.last = Some((LAST_BYTES, Some(due)));
                 continue;
             };
             let room = (*left).min(piece.len());
@@ -559,17 +582,8 @@ impl<R: AsyncRead + Unpin> Output<R> {
                     () = due.as_mut() => None,
                     read = self.reads.read(piece) => Some(read),
                 },
-                // (Past the deadline: only what is ready, however long the task has run.)
-                None => {
-                    let mut buf = ReadBuf::new(piece);
-                    let ready = std::future::poll_fn(|cx| {
-                        Poll::Ready(Pin::new(&mut self.reads).poll_read(cx, &mut buf))
-                    });
-                    match tokio::task::unconstrained(ready).await {
-                        Poll::Ready(read) => Some(read.map(|()| buf.filled().len())),
-                        Poll::Pending => return None,
-                    }
-                }
+                // (Past the deadline: what the pty holds now, until a read would wait.)
+                None => Some(self.reads.read_now(piece)),
             };
             let Some(read) = read else {
                 *until = None;
@@ -660,7 +674,10 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
     let mut until = None;
     let drawn = async {
         let mut piece = vec![0; 8 << 10];
-        while let Some(n) = output.next(child.wait(), &mut piece).await {
+        loop {
+            let next = output.next(child.wait(), &mut piece).await;
+            until = until.or(output.ended.map(|at| at + session::DRAIN));
+            let Some(n) = next else { break };
             let bytes = ViewOutput::Bytes(piece.get(..n).unwrap_or_default().to_vec());
             let sent = send_msg(send, &bytes, VIEW_FRAME);
             if !sent_by(sent, &mut child, &mut until).await {
@@ -669,16 +686,18 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
         }
         child.wait().await.ok()
     };
+    // (What is typed, or a size, that the pty does not take is dropped: once the program has
+    // ended it takes nothing, and the client is still to be sent the last of it. This ends with
+    // the stream; or a message no client of this sends.)
     let typed = async {
-        loop {
-            let taken = match recv_msg(&mut recv, VIEW_FRAME).await {
-                Ok(ViewInput::Bytes(bytes)) => writes.write_all(&bytes).await,
-                Ok(ViewInput::Resize(size)) => fuxix::set_winsize(&master, size.tty()),
-                // The stream's end; or a message no client of this sends.
-                Err(_) => break,
-            };
-            if taken.is_err() {
-                break;
+        while let Ok(input) = recv_msg(&mut recv, VIEW_FRAME).await {
+            match input {
+                ViewInput::Bytes(bytes) => {
+                    let _ = writes.write_all(&bytes).await;
+                }
+                ViewInput::Resize(size) => {
+                    let _ = fuxix::set_winsize(&master, size.tty());
+                }
             }
         }
     };
@@ -709,7 +728,10 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
             }
         };
         let _ = tokio::time::timeout(Duration::from_secs(1), read).await;
-        hang_up(pgid, &mut child).await;
+        // (One that has ended is not: its group's id is no longer its own.)
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            hang_up(pgid, &mut child).await;
+        }
         return Ok(());
     };
     let until = until.unwrap_or_else(|| Instant::now() + session::DRAIN);
@@ -718,7 +740,7 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
     Ok(())
 }
 
-/// Whether `sent` was sent: once `child` has ended, by `until`, `DRAIN` after its end was seen
+/// Whether `sent` was sent: once `child`'s end was first seen, by `until`, `DRAIN` after then
 /// (set here if it ends while this is sent).
 async fn sent_by(
     sent: impl Future<Output = Result<()>>,
@@ -744,13 +766,31 @@ fn pty_error(e: std::io::Error) -> KohError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::Poll;
+    use tokio::io::ReadBuf;
 
-    /// A pty's end, for a test: `bytes` ready to read from `at` on, and then nothing, ever; or,
-    /// `flood`, always more, never waited for.
+    /// A pty's end, for a test: `bytes` held by the kernel from `at` on, and then nothing,
+    /// ever; or, `flood`, always more, never waited for. Tokio sees `bytes` ready only after
+    /// `at`, as it sees a pty's late.
     struct Fake {
         at: Instant,
         bytes: Vec<u8>,
         flood: bool,
+    }
+
+    impl Reads for Fake {
+        fn read_now(&mut self, piece: &mut [u8]) -> std::io::Result<usize> {
+            if self.flood {
+                piece.fill(b'y');
+                return Ok(piece.len());
+            }
+            if Instant::now() < self.at || self.bytes.is_empty() {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let n = self.bytes.len().min(piece.len());
+            piece[..n].copy_from_slice(&self.bytes.drain(..n).collect::<Vec<_>>());
+            Ok(n)
+        }
     }
 
     impl AsyncRead for Fake {
@@ -759,14 +799,13 @@ mod tests {
             _: &mut std::task::Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
-            if self.flood {
-                buf.put_slice(&vec![b'y'; buf.remaining()]);
-            } else if Instant::now() < self.at || self.bytes.is_empty() {
-                // (Woken by the test's clock, which is the only thing that changes this.)
+            // (Woken by the test's clock, which is the only thing that changes this.)
+            if !self.flood && Instant::now() <= self.at {
                 return Poll::Pending;
-            } else {
-                let n = self.bytes.len().min(buf.remaining());
-                buf.put_slice(&self.bytes.drain(..n).collect::<Vec<_>>());
+            }
+            match self.read_now(buf.initialize_unfilled()) {
+                Ok(n) => buf.advance(n),
+                Err(_) => return Poll::Pending,
             }
             Poll::Ready(Ok(()))
         }
@@ -781,8 +820,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_quiet_pty_is_waited_on_until_its_programs_end_and_a_second_and_what_is_ready_then_read()
      {
-        // A pty that has nothing until the deadline, and then its last word: that is read, and
-        // then the reading ends, at the deadline.
+        // A pty that has nothing until the deadline, and then its last word, which tokio does
+        // not yet see: that is read, and then the reading ends, at the deadline.
         let end = Instant::now();
         let mut output = output(end + LAST, b"last", false);
         let mut piece = [0; 64];

@@ -52,13 +52,18 @@ binary, its tests and the fuzz targets share code, and any release may change it
 - A session no longer loses what its program wrote last as it ended (on Linux, under load): it
   reads the pty until it is closed. If what the program started keeps it open, the session stops
   reading at the first of: 1 MiB more read since the program's end; or, one second after the end
-  (a fixed deadline, not reset by output), the first read that would wait. A program whose
-  output never stops is still seen to end, and many clients connecting at once hold up neither
-  the reading nor the deadline.
+  (a fixed deadline, not reset by output), once the pty holds nothing more (what it holds then
+  is read). What the kernel hands koh later than that, while something may still hold the pty,
+  is lost: koh cannot tell a held pty from a late one. A program whose output never stops is
+  still seen to end, and many clients connecting at once hold up neither the reading nor the
+  deadline.
+- A session serves 64 connections at once at most (past that, one is closed unanswered) and
+  closes one that says nothing for five seconds: connections that come and go, or stay silent,
+  no longer pile up in it.
 - `koh connect` with no `--session` no longer loses what its program wrote last as it ended (on
-  Linux, under load): it reads the pty as a session does, with the same bounds. Once the program
-  has ended, what is still to be sent, its code too, has ten seconds: a client that takes
-  nothing more is not waited on for ever.
+  Linux, under load): it reads the pty as a session does, with the same bounds. From when koh
+  sees the program's end, what is still to be sent, its code too, has ten seconds: a client
+  that takes nothing more is not waited on for ever. What is typed then is dropped.
 
 ## [0.20.0] — 2026-11-29
 

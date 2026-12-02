@@ -360,8 +360,9 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
         }
     });
     // (Clients are taken and let go in a task of their own: however many come, the reading of
-    // the program, its end and the bounds after it never wait on them. Stopped, it gives back
-    // the clients attached, and lets the socket go.)
+    // the program, its end and the bounds after it never wait on them. Those that ended are let
+    // go before one more is taken; past `CLIENTS` at once, it is closed unheard. Stopped, it
+    // gives back the clients attached, and lets the socket go.)
     let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
     let taking = tokio::spawn({
         let shared = shared.clone();
@@ -373,15 +374,16 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
                 shared.clone(),
             ));
             loop {
-                tokio::select! {
+                let accepted = tokio::select! {
                     biased;
                     _ = &mut stopped => return clients,
-                    accepted = listener.accept() => {
-                        if let Ok((sock, _)) = accepted {
-                            clients.spawn(client(sock, None, shared.clone()));
-                        }
-                    }
-                    Some(_) = clients.join_next() => {}
+                    accepted = listener.accept() => accepted,
+                };
+                while clients.try_join_next().is_some() {}
+                if let Ok((sock, _)) = accepted
+                    && clients.len() < CLIENTS
+                {
+                    clients.spawn(client(sock, None, shared.clone()));
                 }
             }
         }
@@ -408,6 +410,12 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
 
 /// How long a session whose program has ended waits for its clients to take the last of it.
 pub(crate) const DRAIN: Duration = Duration::from_secs(10);
+
+/// How many connections a session serves at once at most (`koh serve`'s each), attached or not.
+const CLIENTS: usize = 64;
+
+/// How long a connection has to say what it wants: `koh serve` says it as it connects.
+const HELLO_WAIT: Duration = Duration::from_secs(5);
 
 /// How often the screen is resized at most: what is asked meanwhile, the last of it, waits.
 const RESIZES: Duration = Duration::from_millis(50);
@@ -583,9 +591,9 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
     let (mut from, mut to) = sock.into_split();
     let hello = match hello {
         Some(hello) => hello,
-        None => match get(&mut from, MAX_CTRL).await {
-            Ok(hello) => hello,
-            Err(_) => return,
+        None => match tokio::time::timeout(HELLO_WAIT, get(&mut from, MAX_CTRL)).await {
+            Ok(Ok(hello)) => hello,
+            _ => return,
         },
     };
     let size = match hello {
@@ -904,9 +912,10 @@ mod tests {
         };
         let lost = tokio::time::timeout(Duration::from_secs(120), runs).await;
         assert_eq!(lost.ok(), Some(0), "of {RUNS} last screens");
-        // One that leaves the pty open in what it started, which writes nothing, while a client
-        // connects to the session over and over: it ends, its last screen sent. (On Linux the pty
-        // stays open, and the deadline ends it.)
+        // One that leaves the pty open in what it started, which writes nothing, while more
+        // connect to the session, silent, than it serves, and then more over and over: it ends,
+        // its last screen sent, and it never holds more than it serves. (On Linux the pty stays
+        // open, and the deadline ends it.)
         let group = scratch.0.join("group");
         let group = group.to_str().unwrap();
         let held = format!("echo $$ > '{group}'; trap '' HUP; sleep 30 &");
@@ -916,17 +925,52 @@ mod tests {
         let knock = || {
             let (path, done) = (path.clone(), done.clone());
             knocks = Some(std::thread::spawn(move || {
+                let connect = || std::os::unix::net::UnixStream::connect(&path);
+                let held: Vec<_> = (0..CLIENTS + 36).filter_map(|_| connect().ok()).collect();
+                std::thread::sleep(Duration::from_millis(200));
+                drop(held);
+                // (Those gone, one is served again.)
+                let info = encode(&Hello::Info, MAX_CTRL).unwrap();
+                let asked = [&(info.len() as u32).to_be_bytes()[..], &info].concat();
+                let mut answered = false;
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    drop(std::os::unix::net::UnixStream::connect(&path));
+                    let Ok(mut sock) = connect() else {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    };
+                    if !answered {
+                        sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                        let mut reply = [0; 5];
+                        let ok = sock
+                            .write_all(&asked)
+                            .and_then(|()| sock.read_exact(&mut reply));
+                        let ok = ok.ok().map(|()| decode::<Reply>(&reply[4..], MAX_CTRL));
+                        answered = matches!(ok, Some(Ok(Reply::Ok)));
+                    }
                 }
+                answered
             }));
         };
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tasks = tokio::spawn({
+            let most = most.clone();
+            async move {
+                loop {
+                    let alive = tokio::runtime::Handle::current()
+                        .metrics()
+                        .num_alive_tasks();
+                    most.fetch_max(alive, std::sync::atomic::Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        });
         let begun = Instant::now();
         let quiet = tokio::time::timeout(Duration::from_secs(10), ended(&path, &script, knock));
         let quiet = quiet.await;
         let took = begun.elapsed();
+        tasks.abort();
         done.store(true, std::sync::atomic::Ordering::Relaxed);
-        knocks.expect("the session said yes").join().unwrap();
+        let answered = knocks.expect("the session said yes").join().unwrap();
         let killed = |group: &str| {
             let mut pid = String::new();
             fuxix::open_regular(group)
@@ -945,6 +989,10 @@ mod tests {
             code == 3 && screen.starts_with("the-last-screen"),
             "{code} {screen:?}"
         );
+        // (Its clients, and a few of its own and the test's.)
+        let most = most.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(most <= CLIENTS + 8, "{most} tasks at once");
+        assert!(answered, "served none once the silent were gone");
         // And one that leaves what floods the pty: it ends too.
         let script =
             format!("echo $$ > '{group}'; trap '' HUP; yes & printf the-last-screen; exit 3");
@@ -956,4 +1004,11 @@ mod tests {
 
     /// How many times a program that ends at once is run in a session.
     const RUNS: usize = 200;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_says_nothing_is_let_go() {
+        let (sock, _silent) = UnixStream::pair().unwrap();
+        let served = tokio::time::timeout(HELLO_WAIT * 2, client(sock, None, shared())).await;
+        assert!(served.is_ok(), "waited on a connection that says nothing");
+    }
 }

@@ -939,8 +939,8 @@ mod tests {
         };
         killed(group);
         let (code, screen) = quiet.expect("a session ended within 10 s of its program");
-        #[cfg(target_os = "linux")]
-        assert!(took >= LAST, "{took:?}");
+        // (Elsewhere, the pty may be closed at once: see `Output`.)
+        assert!(took >= LAST || !cfg!(target_os = "linux"), "{took:?}");
         assert!(
             code == 3 && screen.starts_with("the-last-screen"),
             "{code} {screen:?}"

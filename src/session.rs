@@ -917,15 +917,15 @@ mod tests {
         }
         assert_eq!(lost, 0, "of 200 last screens");
         // One that leaves the pty open in what it started: its session ends within `LAST` of it,
-        // its last screen sent.
+        // its last screen sent. (On Linux only is it left open: macOS revokes a terminal whose
+        // session's leader, the program, has ended.)
         let script = "trap '' HUP; sleep 5 & printf the-last-screen; exit 3";
         let begun = Instant::now();
         let (code, screen) = ended(&path, script).await;
         let took = begun.elapsed();
-        assert!(
-            took >= LAST && took < LAST + Duration::from_secs(2),
-            "{took:?}"
-        );
+        assert!(took < LAST + Duration::from_secs(2), "{took:?}");
+        #[cfg(target_os = "linux")]
+        assert!(took >= LAST, "{took:?}");
         assert!(
             code == 3 && screen.starts_with("the-last-screen"),
             "{code} {screen:?}"

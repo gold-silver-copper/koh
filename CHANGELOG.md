@@ -55,6 +55,10 @@ binary, its tests and the fuzz targets share code, and any release may change it
   (a fixed deadline, not reset by output), the first read that would wait. A program whose
   output never stops is still seen to end, and many clients connecting at once hold up neither
   the reading nor the deadline.
+- `koh connect` with no `--session` no longer loses what its program wrote last as it ended (on
+  Linux, under load): it reads the pty as a session does, with the same bounds. Once the program
+  has ended, what is still to be sent, its code too, has ten seconds: a client that takes
+  nothing more is not waited on for ever.
 
 ## [0.20.0] — 2026-11-29
 

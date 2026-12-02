@@ -35,7 +35,7 @@ use crate::proto::{
     Connect, MAX_CTRL, Reply, SessionInfo, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, decode,
     encode, send_msg,
 };
-use crate::server::{Output, Pty, Start, code_of, spawn_pty};
+use crate::server::{Pty, Start, code_of, spawn_pty};
 use crate::{Exit, KohError, Result, is_safe_name};
 
 /// What `koh serve` says first on a session's socket. A session answers each with a `Reply`;
@@ -334,8 +334,7 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
     let Pty {
         mut child,
         master,
-        slave,
-        reads,
+        mut output,
         writes,
     } = match spawn_pty(&start) {
         Ok(pty) => pty,
@@ -344,7 +343,6 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
             return Err(e);
         }
     };
-    let mut output = Output::new(reads, slave);
     let tty = start.size.tty();
     let shared = Shared::new(Term::new(tty.cols.into(), tty.rows.into()), master, writes);
     // (The emulator's answers are written apart from the reading, which a program that does not
@@ -409,7 +407,7 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
 }
 
 /// How long a session whose program has ended waits for its clients to take the last of it.
-const DRAIN: Duration = Duration::from_secs(10);
+pub(crate) const DRAIN: Duration = Duration::from_secs(10);
 
 /// How often the screen is resized at most: what is asked meanwhile, the last of it, waits.
 const RESIZES: Duration = Duration::from_millis(50);
@@ -936,7 +934,8 @@ mod tests {
                 .read_to_string(&mut pid)
                 .unwrap();
             let pid: i32 = pid.trim().parse().unwrap();
-            fuxix::signal_to(-pid, 9).unwrap();
+            // (Gone already, if it ended as its pty was closed.)
+            let _ = fuxix::signal_to(-pid, 9);
         };
         killed(group);
         let (code, screen) = quiet.expect("a session ended within 10 s of its program");

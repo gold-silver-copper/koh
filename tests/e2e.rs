@@ -1489,6 +1489,50 @@ fn first_attaches_at_once_start_one_program() {
     assert_eq!(pids.len(), 1, "{pids:?}");
 }
 
+#[test]
+fn what_a_program_writes_as_it_ends_reaches_koh_connect_with_no_session() {
+    // A program on a pty of its own that writes its last word and ends at once: each time, the
+    // client is sent all of it, then its code.
+    let host = Host::start("connect-last", &[]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runs = 200;
+    let lost = runtime.block_on(async {
+        let client = host.client().await;
+        let asks = Request::Connect(Connect {
+            size: ViewSize {
+                cols: 80,
+                rows: 24,
+                xpixel: 0,
+                ypixel: 0,
+            },
+            term: String::new(),
+            argv: sh("printf the-last-word; exit 3"),
+            cwd: None,
+            session: None,
+            create: false,
+        });
+        let each = || async {
+            let (_send, mut recv) = client.request(&asks).await.unwrap();
+            let mut drawn = Vec::new();
+            loop {
+                match recv_msg::<ViewOutput>(&mut recv, VIEW_FRAME).await.unwrap() {
+                    ViewOutput::Bytes(bytes) => drawn.extend(bytes),
+                    ViewOutput::Exit(code) => break (code, drawn),
+                }
+            }
+        };
+        let mut lost = 0;
+        for _ in 0..runs {
+            let each = tokio::time::timeout(Duration::from_secs(20), each()).await;
+            let (code, drawn) = each.expect("a program's end reached its client within 20 s");
+            assert_eq!(code, 3);
+            lost += usize::from(!drawn.windows(13).any(|word| word == b"the-last-word"));
+        }
+        lost
+    });
+    assert_eq!(lost, 0, "of {runs} last words");
+}
+
 /// A program that takes what is typed as it is typed, into the file `out`: it says READY once
 /// its terminal is raw, and then reads.
 fn reads_into(out: &Path) -> Vec<String> {

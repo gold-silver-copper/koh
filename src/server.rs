@@ -487,13 +487,11 @@ impl Start {
     }
 }
 
-/// A program running on a pty: its end of the pty, read and written as it is ready, and the
-/// program's end, kept open to see what the program has not read of it.
+/// A program running on a pty: its end of the pty, read (`output`) and written as it is ready.
 pub(crate) struct Pty {
     pub child: tokio::process::Child,
     pub master: std::fs::File,
-    pub slave: std::fs::File,
-    pub reads: pipe::Receiver,
+    pub output: Output<pipe::Receiver>,
     pub writes: pipe::Sender,
 }
 
@@ -526,6 +524,11 @@ impl<R: AsyncRead + Unpin> Output<R> {
     pub(crate) fn new(reads: R, slave: std::fs::File) -> Self {
         let (slave, last) = (Some(slave), None);
         Self { reads, slave, last }
+    }
+
+    /// The program's end of the pty, while the program lives.
+    fn slave(&self) -> Option<&std::fs::File> {
+        self.slave.as_ref()
     }
 
     /// The next piece of what the program wrote, read into `piece` (its length), `ended` being
@@ -620,11 +623,11 @@ pub(crate) fn spawn_pty(start: &Start) -> Result<Pty> {
             };
             KohError::new(code, format!("spawn: {e}"))
         })?;
+    let output = Output::new(reads, slave);
     Ok(Pty {
         child,
         master,
-        slave,
-        reads,
+        output,
         writes,
     })
 }
@@ -646,32 +649,21 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
     let Pty {
         mut child,
         master,
-        slave,
-        mut reads,
+        mut output,
         mut writes,
     } = spawn_pty(&start)?;
     let pgid = child.id();
     send_msg(send, &Reply::Ok, MAX_CTRL).await?;
-    // (The program's end of the pty is kept open here too, to see what it has not read of it.
-    // So the pty does not say when the program has ended: the program does.)
     let unread = send.stopped();
+    // (Once the program has ended, what is still sent has until then: a client that takes
+    // nothing more is not waited on for ever.)
+    let mut until = None;
     let drawn = async {
         let mut piece = vec![0; 8 << 10];
-        loop {
-            // (Once the program has ended, what it drew last is all there to be read.)
-            let read = tokio::select! {
-                biased;
-                read = reads.read(&mut piece) => read,
-                _ = child.wait() => reads.try_read(&mut piece),
-            };
-            let Ok(n @ 1..) = read else {
-                break;
-            };
-            let bytes = piece.get(..n).unwrap_or_default().to_vec();
-            if send_msg(send, &ViewOutput::Bytes(bytes), VIEW_FRAME)
-                .await
-                .is_err()
-            {
+        while let Some(n) = output.next(child.wait(), &mut piece).await {
+            let bytes = ViewOutput::Bytes(piece.get(..n).unwrap_or_default().to_vec());
+            let sent = send_msg(send, &bytes, VIEW_FRAME);
+            if !sent_by(sent, &mut child, &mut until).await {
                 return None;
             }
         }
@@ -704,9 +696,15 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
     let Some(status) = ended else {
         // What was typed is the program's to read before it is hung up: a second for it, while
         // it lives.
-        let unread = || fuxix::wait([(Some(slave.as_fd()), fuxix::POLLIN)], 0);
+        let slave = output.slave();
+        let unread = || {
+            slave.is_some_and(|slave| {
+                let typed = fuxix::wait([(Some(slave.as_fd()), fuxix::POLLIN)], 0);
+                typed.is_ok_and(|[typed]| typed != 0)
+            })
+        };
         let read = async {
-            while matches!(child.try_wait(), Ok(None)) && unread().is_ok_and(|[typed]| typed != 0) {
+            while matches!(child.try_wait(), Ok(None)) && unread() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };
@@ -714,7 +712,29 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
         hang_up(pgid, &mut child).await;
         return Ok(());
     };
-    send_msg(send, &ViewOutput::Exit(code_of(status)), VIEW_FRAME).await
+    let until = until.unwrap_or_else(|| Instant::now() + session::DRAIN);
+    let exit = ViewOutput::Exit(code_of(status));
+    let _ = timeout_at(until, send_msg(send, &exit, VIEW_FRAME)).await;
+    Ok(())
+}
+
+/// Whether `sent` was sent: once `child` has ended, by `until`, `DRAIN` after its end was seen
+/// (set here if it ends while this is sent).
+async fn sent_by(
+    sent: impl Future<Output = Result<()>>,
+    child: &mut tokio::process::Child,
+    until: &mut Option<Instant>,
+) -> bool {
+    let mut sent = pin!(sent);
+    let by = match until {
+        Some(by) => *by,
+        None => tokio::select! {
+            biased;
+            sent = &mut sent => return sent.is_ok(),
+            _ = child.wait() => *until.insert(Instant::now() + session::DRAIN),
+        },
+    };
+    timeout_at(by, sent).await.is_ok_and(|sent| sent.is_ok())
 }
 
 fn pty_error(e: std::io::Error) -> KohError {

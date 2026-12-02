@@ -913,39 +913,50 @@ mod tests {
         let lost = tokio::time::timeout(Duration::from_secs(120), runs).await;
         assert_eq!(lost.ok(), Some(0), "of {RUNS} last screens");
         // One that leaves the pty open in what it started, which writes nothing, while more
-        // connect to the session, silent, than it serves, and then more over and over: it ends,
-        // its last screen sent, and it never holds more than it serves. (On Linux the pty stays
-        // open, and the deadline ends it.)
+        // connect to the session, silent, than it serves, and then more over and over: it never
+        // holds more than it serves, serves one again once those are gone, and ends, its last
+        // screen sent. (It ends once that is seen, `go`. On Linux the pty stays open, and the
+        // deadline ends the session.)
         let group = scratch.0.join("group");
         let group = group.to_str().unwrap();
+        let go = scratch.0.join("go");
         let held = format!("echo $$ > '{group}'; trap '' HUP; sleep 30 &");
-        let script = format!("{held} printf the-last-screen; exit 3");
+        let wait = format!("while [ ! -e '{}' ]; do sleep 0.01; done", go.display());
+        let script = format!("{held} {wait}; printf the-last-screen; exit 3");
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut knocks = None;
         let knock = || {
-            let (path, done) = (path.clone(), done.clone());
+            let (path, done, go) = (path.clone(), done.clone(), go.clone());
             knocks = Some(std::thread::spawn(move || {
                 let connect = || std::os::unix::net::UnixStream::connect(&path);
                 let held: Vec<_> = (0..CLIENTS + 36).filter_map(|_| connect().ok()).collect();
                 std::thread::sleep(Duration::from_millis(200));
                 drop(held);
-                // (Those gone, one is served again.)
                 let info = encode(&Hello::Info, MAX_CTRL).unwrap();
                 let asked = [&(info.len() as u32).to_be_bytes()[..], &info].concat();
-                let mut answered = false;
-                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let ask = || {
                     let Ok(mut sock) = connect() else {
-                        std::thread::sleep(Duration::from_millis(1));
-                        continue;
+                        return false;
                     };
-                    if !answered {
-                        sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-                        let mut reply = [0; 5];
-                        let ok = sock
-                            .write_all(&asked)
-                            .and_then(|()| sock.read_exact(&mut reply));
-                        let ok = ok.ok().map(|()| decode::<Reply>(&reply[4..], MAX_CTRL));
-                        answered = matches!(ok, Some(Ok(Reply::Ok)));
+                    sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    let mut reply = [0; 5];
+                    let ok = sock
+                        .write_all(&asked)
+                        .and_then(|()| sock.read_exact(&mut reply));
+                    let ok = ok.ok().map(|()| decode::<Reply>(&reply[4..], MAX_CTRL));
+                    matches!(ok, Some(Ok(Reply::Ok)))
+                };
+                let answered = (0..200).any(|_| {
+                    let served = ask();
+                    if !served {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    served
+                });
+                fs::write(&go, "").unwrap();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    if connect().is_err() {
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                 }
                 answered

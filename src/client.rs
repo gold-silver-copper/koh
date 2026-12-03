@@ -23,8 +23,9 @@ use crate::net::{
     view_transport_config,
 };
 use crate::proto::{
-    Connect, ExecServerMsg, MAX_CHUNK, MAX_CTRL, Reply, Request, VIEW_FRAME, ViewInput, ViewOutput,
-    ViewSize, encode, recv_msg, recv_msg_opt, send_frame, send_msg,
+    Connect, ExecServerMsg, LAST_SCREEN, MAX_CHUNK, MAX_CTRL, Reply, Request, VIEW_CHUNK,
+    VIEW_FRAME, ViewInput, ViewOutput, ViewSize, encode, is_valid_term, recv_msg, recv_msg_opt,
+    send_frame, send_msg,
 };
 use crate::{Exit, KohError, Result};
 
@@ -394,7 +395,7 @@ impl Client {
     async fn session(&mut self, opts: ConnectOptions, console: &mut Console) -> Result<i32> {
         let mut keys = Keys::default();
         let term = std::env::var("TERM").unwrap_or_default();
-        let named = term.len() <= 64 && term.bytes().all(|b| b.is_ascii_graphic());
+        let named = is_valid_term(&term);
         let mut asks = Connect {
             size: console.size(),
             term: if named { term } else { String::new() },
@@ -470,10 +471,7 @@ impl Client {
 /// What a run gives: its stream; or what went wrong, and whether that is the last word.
 type Attaching = std::result::Result<(SendStream, RecvStream), (bool, KohError)>;
 
-/// How long the terminal is waited for to take a program's last screen, once it has ended.
-const LAST: Duration = Duration::from_secs(10);
-
-/// Waits, `LAST` at most, until the writer has written all it was handed: why it did not, if
+/// Waits, `LAST_SCREEN` at most, until the writer has written all it was handed: why it did not, if
 /// it did not (the writer gone, as a write failed, or the time up).
 async fn written(out: &mpsc::Sender<Put>) -> std::result::Result<(), &'static str> {
     let (done, written) = tokio::sync::oneshot::channel();
@@ -481,7 +479,7 @@ async fn written(out: &mpsc::Sender<Put>) -> std::result::Result<(), &'static st
         out.send(Put::Written(done)).await.ok()?;
         written.await.ok()
     };
-    match tokio::time::timeout(LAST, drained).await {
+    match tokio::time::timeout(LAST_SCREEN, drained).await {
         Ok(Some(())) => Ok(()),
         Ok(None) => Err("the terminal could not be written"),
         Err(_) => Err("the terminal did not take it in time"),
@@ -878,7 +876,7 @@ impl Console {
                             Err(why) => Err(KohError::failed(format!(
                                 "the program ended ({code}), and its last screen was not shown: \
                                  {why} ({} s at most)",
-                                LAST.as_secs()
+                                LAST_SCREEN.as_secs()
                             ))),
                         };
                     }
@@ -1056,9 +1054,9 @@ impl Keys {
             return;
         }
         self.held += bytes.len();
-        for piece in bytes.chunks(VIEW_FRAME - 16) {
+        for piece in bytes.chunks(VIEW_CHUNK) {
             match self.ready.back_mut() {
-                Some(last) if last.len() + piece.len() <= VIEW_FRAME - 16 => last.extend(piece),
+                Some(last) if last.len() + piece.len() <= VIEW_CHUNK => last.extend(piece),
                 _ => self.ready.push_back(piece.to_vec()),
             }
         }
@@ -1530,7 +1528,7 @@ mod tests {
         }
         assert_eq!(keys.held, MAX_HELD);
         let piece = keys.next(&mut reads).await.unwrap();
-        assert!(piece.len() == VIEW_FRAME - 16 && send_fits(&piece));
+        assert!(piece.len() == VIEW_CHUNK && send_fits(&piece));
         (keys.ready, keys.held) = (VecDeque::new(), 0);
         drop(terminal);
         assert_eq!(keys.next(&mut reads).await, Err(0));

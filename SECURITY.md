@@ -31,9 +31,9 @@ credit reporters who want it.
   `handle_connection`).
 - The wire decoders and their bounds (`src/proto.rs`), on both ends.
 - Commands the server starts (`src/server.rs`, `handle_exec`; and `handle_connect`, the
-  program on a pty that `koh connect` asks for, with the check of what it says of its terminal,
-  and that it is hung up with its stream); and sessions (`src/session.rs`): the private folder
-  of their sockets, and the bounds on what a session keeps for a client.
+  program on a pty that `koh connect` asks for, with the check of what it says of its terminal
+  in `src/pty.rs`, and that it is hung up with its stream); and sessions (`src/session.rs`):
+  the private folder of their sockets, and the bounds on what a session keeps for a client.
 - What a server can do to a client: a terminal's output, and no more (`src/client.rs`:
   `attach`, `Console`, `reset`). koh writes the program's bytes to the
   terminal unread; the [threat model](docs/THREAT_MODEL.md) lists what a terminal lets output

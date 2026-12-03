@@ -12,11 +12,21 @@ pub const ALPN: &[u8] = b"koh/24";
 
 pub const MAX_PROOF: usize = 512;
 pub const MAX_CTRL: usize = 1 << 20; // 1 MiB
-pub const MAX_FRAME: usize = 8 << 20; // 8 MiB
 pub const MAX_CHUNK: usize = 256 << 10; // 256 KiB
 /// The most bytes of one message on a terminal's stream, either way: a piece of what the program
 /// drew, or of what was typed.
 pub const VIEW_FRAME: usize = 16 << 10;
+/// The most bytes in one such message's `Bytes`, so that it is no longer than `VIEW_FRAME`.
+pub const VIEW_CHUNK: usize = VIEW_FRAME - 16;
+
+/// How long, once its program has ended, a terminal's last screen and the program's code have
+/// at most: to be sent by the server, and to be shown by the client.
+pub const LAST_SCREEN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether `term` is a `TERM` a client says and a server takes: printable, at most 64 bytes.
+pub fn is_valid_term(term: &str) -> bool {
+    term.len() <= 64 && term.bytes().all(|b| b.is_ascii_graphic())
+}
 
 /// TLS-bound client authentication proof sent first on every connection's first stream.
 #[derive(Debug, Serialize, Deserialize)]

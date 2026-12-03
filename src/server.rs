@@ -1,12 +1,11 @@
 //! `koh serve`: QUIC listener, TLS-bound client auth,
 //! raw exec, and programs on a pty for `koh connect`.
 
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::fd::AsFd as _;
-use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,22 +13,19 @@ use std::time::Duration;
 
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::unix::pipe;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, Sleep, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
-use crate::keys::{
-    Role, expand_home, hold_for_serving, home_dir, load_clients, load_or_create_key,
-};
+use crate::keys::{Role, hold_for_serving, load_clients, load_or_create_key};
 use crate::net::{bind_server, close_with, verify_client};
 use crate::proto::{
-    CloseCode, Connect, ExecServerMsg, MAX_CHUNK, MAX_CTRL, Reply, Request, VIEW_FRAME, ViewInput,
-    ViewOutput, ViewSize, recv_msg, send_msg,
+    CloseCode, ExecServerMsg, LAST_SCREEN, MAX_CHUNK, MAX_CTRL, Reply, Request, VIEW_FRAME,
+    ViewInput, ViewOutput, recv_msg, send_msg,
 };
+use crate::pty::{Pty, Start, check_cmd, code_of, resolve_cwd, spawn_pty};
 use crate::{Exit, KohError, Result, after, session};
-use serde::{Deserialize, Serialize};
 
 pub struct ServeOptions {
     pub key_file: Option<PathBuf>,
@@ -300,13 +296,6 @@ async fn handle_connection(conn: Connection, state: Arc<ServerState>, prove_by: 
     requests.shutdown().await;
 }
 
-fn resolve_cwd(cwd: Option<&str>) -> Result<PathBuf> {
-    match cwd {
-        Some(dir) => expand_home(Path::new(dir)),
-        None => home_dir(),
-    }
-}
-
 async fn dispatch(
     req: Request,
     state: &ServerState,
@@ -333,16 +322,6 @@ async fn dispatch(
             send_msg(send, &screen, MAX_CTRL).await
         }
     }
-}
-
-fn check_cmd<'a>(argv: &'a [String], cwd: &Path) -> Result<(&'a str, &'a [String])> {
-    if !cwd.is_dir() {
-        let missing = format!("no such directory: {}", cwd.display());
-        return Err(KohError::new(Exit::CANNOT_START, missing));
-    }
-    argv.split_first()
-        .map(|(p, a)| (p.as_str(), a))
-        .ok_or_else(|| KohError::usage("missing command"))
 }
 
 /// Raw non-PTY exec: separate stdout/stderr, raw stdin, and group hangup whenever the client goes.
@@ -450,210 +429,6 @@ async fn hang_up(pgid: Option<u32>, child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
-/// A program for a pty, as the server has checked it: the client's size and `TERM`, the
-/// program (with none asked, the server's shell as a login shell) and its folder.
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct Start {
-    pub size: ViewSize,
-    term: String,
-    argv: Vec<String>,
-    dir: PathBuf,
-    login: bool,
-}
-
-impl Start {
-    pub(crate) fn of(asked: Connect, shell: &str) -> Result<Self> {
-        if asked.term.len() > 64 || !asked.term.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(KohError::usage(
-                "a client's TERM is printable, and at most 64 bytes",
-            ));
-        }
-        let dir = resolve_cwd(asked.cwd.as_deref())?;
-        let login = asked.argv.is_empty();
-        let argv = if login {
-            vec![shell.to_string()]
-        } else {
-            asked.argv
-        };
-        check_cmd(&argv, &dir)?;
-        Ok(Self {
-            size: asked.size,
-            term: asked.term,
-            argv,
-            dir,
-            login,
-        })
-    }
-}
-
-/// A program running on a pty: its end of the pty, read (`output`) and written as it is ready.
-pub(crate) struct Pty {
-    pub child: tokio::process::Child,
-    pub master: std::fs::File,
-    pub output: Output<pipe::Receiver>,
-    pub writes: pipe::Sender,
-}
-
-/// How long after its program's end a pty is waited on at most, and how much more of it is read
-/// at most: see `Output`.
-pub(crate) const LAST: Duration = Duration::from_secs(1);
-const LAST_BYTES: usize = 1 << 20;
-
-/// What a program on a pty writes, read from the pty's end here: as it comes while the program
-/// lives; once it has ended, until the first of
-/// - the pty is closed (EOF or EIO), as it is once all the program wrote has been read and
-///   nothing it started still holds the pty;
-/// - `LAST_BYTES` more were read;
-/// - `LAST` has passed since the end was seen (a fixed deadline), and the pty holds nothing
-///   now: what it holds then is still read, as `read(2)` has it, not as tokio last saw it.
-///
-/// What the program wrote and was not read is at most what a pty holds, far less than
-/// `LAST_BYTES`. What the kernel hands the pty's end here later than `LAST` after the end,
-/// while something may still hold the pty, is not read: a pty that is held and one that is
-/// late look the same.
-pub(crate) struct Output<R> {
-    reads: R,
-    /// The program's end of the pty, kept while it lives: a program that closes its own does
-    /// not close the pty, and what it has not read of it can be seen.
-    slave: Option<std::fs::File>,
-    /// When the program's end was seen here, once it was.
-    ended: Option<Instant>,
-    /// Once the program has ended: how much more is read at most, and until when reads are
-    /// waited for (`None` once it has passed).
-    last: Option<(usize, Option<Pin<Box<Sleep>>>)>,
-}
-
-/// A pty's end that is read here: as tokio has it ready, and as the kernel has it now.
-pub(crate) trait Reads: AsyncRead + Unpin {
-    /// A read that does not wait, of what the kernel holds now, whatever tokio last saw.
-    fn read_now(&mut self, piece: &mut [u8]) -> std::io::Result<usize>;
-}
-
-impl Reads for pipe::Receiver {
-    fn read_now(&mut self, piece: &mut [u8]) -> std::io::Result<usize> {
-        // (The same open pty, which does not wait: see `spawn_pty`.)
-        std::fs::File::from(self.as_fd().try_clone_to_owned()?).read(piece)
-    }
-}
-
-impl<R: Reads> Output<R> {
-    pub(crate) fn new(reads: R, slave: std::fs::File) -> Self {
-        let (slave, ended, last) = (Some(slave), None, None);
-        Self {
-            reads,
-            slave,
-            ended,
-            last,
-        }
-    }
-
-    /// The program's end of the pty, while the program lives.
-    fn slave(&self) -> Option<&std::fs::File> {
-        self.slave.as_ref()
-    }
-
-    /// The next piece of what the program wrote, read into `piece` (its length), `ended` being
-    /// its end; `None` once there is no more.
-    pub(crate) async fn next<T>(
-        &mut self,
-        ended: impl Future<Output = T>,
-        piece: &mut [u8],
-    ) -> Option<usize> {
-        let mut ended = pin!(ended);
-        loop {
-            let Some((left, until)) = &mut self.last else {
-                // (Its end first: a program whose output never stops is still seen to end.)
-                tokio::select! {
-                    biased;
-                    _ = &mut ended => {}
-                    read = self.reads.read(piece) => return read.ok().filter(|&n| n > 0),
-                }
-                self.slave = None;
-                let at = *self.ended.insert(Instant::now());
-                let due = Box::pin(tokio::time::sleep_until(at + LAST));
-                self.last = Some((LAST_BYTES, Some(due)));
-                continue;
-            };
-            let room = (*left).min(piece.len());
-            let piece = piece.get_mut(..room).filter(|piece| !piece.is_empty())?;
-            let read = match until {
-                Some(due) => tokio::select! {
-                    biased;
-                    () = due.as_mut() => None,
-                    read = self.reads.read(piece) => Some(read),
-                },
-                // (Past the deadline: what the pty holds now, until a read would wait.)
-                None => Some(self.reads.read_now(piece)),
-            };
-            let Some(read) = read else {
-                *until = None;
-                continue;
-            };
-            let n = read.ok().filter(|&n| n > 0)?;
-            *left = left.saturating_sub(n);
-            return Some(n);
-        }
-    }
-}
-
-/// Starts the program on a pty of its own, leading a session whose controlling terminal the
-/// pty is.
-pub(crate) fn spawn_pty(start: &Start) -> Result<Pty> {
-    let (prog, args) = check_cmd(&start.argv, &start.dir)?;
-    let (master, slave) = fuxix::pty(start.size.tty()).map_err(pty_error)?;
-    // (The pty's end here is read and written as it is ready, as a pipe's is: tokio's two ends
-    // of one take any descriptor that does not wait.)
-    let reads = master
-        .try_clone()
-        .and_then(pipe::Receiver::from_file_unchecked);
-    let writes = master
-        .try_clone()
-        .and_then(pipe::Sender::from_file_unchecked);
-    let (reads, writes) = (reads.map_err(pty_error)?, writes.map_err(pty_error)?);
-    let end = || slave.try_clone().map(Stdio::from).map_err(pty_error);
-    let mut program = std::process::Command::new(prog);
-    program
-        .args(args)
-        .current_dir(&start.dir)
-        .stdin(end()?)
-        .stdout(end()?)
-        .stderr(end()?);
-    if start.login {
-        let name = Path::new(prog).file_name().unwrap_or_default();
-        program.arg0(format!("-{}", name.to_string_lossy()));
-    }
-    if !start.term.is_empty() {
-        program.env("TERM", &start.term);
-    }
-    fuxix::new_session(&mut program, true);
-    let child = tokio::process::Command::from(program)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            let code = if e.kind() == std::io::ErrorKind::NotFound {
-                Exit::NOT_FOUND
-            } else {
-                Exit::CANNOT_START
-            };
-            KohError::new(code, format!("spawn: {e}"))
-        })?;
-    let output = Output::new(reads, slave);
-    Ok(Pty {
-        child,
-        master,
-        output,
-        writes,
-    })
-}
-
-/// An exit status as a code: 128 + N for signal N.
-pub(crate) fn code_of(status: std::process::ExitStatus) -> i32 {
-    status
-        .code()
-        .or_else(|| status.signal().map(|s| 128 + s))
-        .unwrap_or(1)
-}
-
 /// `koh connect` with no session: a program on a pty of the client's size, with the client's
 /// `TERM`. What it draws is sent as it comes and what is typed is written to it, each as its
 /// own end takes it. It ends with the program, whose status is the last word; or with the
@@ -676,7 +451,7 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
         let mut piece = vec![0; 8 << 10];
         loop {
             let next = output.next(child.wait(), &mut piece).await;
-            until = until.or(output.ended.map(|at| at + session::DRAIN));
+            until = until.or(output.ended().map(|at| at + LAST_SCREEN));
             let Some(n) = next else { break };
             let bytes = ViewOutput::Bytes(piece.get(..n).unwrap_or_default().to_vec());
             let sent = send_msg(send, &bytes, VIEW_FRAME);
@@ -734,13 +509,13 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
         }
         return Ok(());
     };
-    let until = until.unwrap_or_else(|| Instant::now() + session::DRAIN);
+    let until = until.unwrap_or_else(|| Instant::now() + LAST_SCREEN);
     let exit = ViewOutput::Exit(code_of(status));
     let _ = timeout_at(until, send_msg(send, &exit, VIEW_FRAME)).await;
     Ok(())
 }
 
-/// Whether `sent` was sent: once `child`'s end was first seen, by `until`, `DRAIN` after then
+/// Whether `sent` was sent: once `child`'s end was first seen, by `until`, `LAST_SCREEN` after then
 /// (set here if it ends while this is sent).
 async fn sent_by(
     sent: impl Future<Output = Result<()>>,
@@ -753,95 +528,8 @@ async fn sent_by(
         None => tokio::select! {
             biased;
             sent = &mut sent => return sent.is_ok(),
-            _ = child.wait() => *until.insert(Instant::now() + session::DRAIN),
+            _ = child.wait() => *until.insert(Instant::now() + LAST_SCREEN),
         },
     };
     timeout_at(by, sent).await.is_ok_and(|sent| sent.is_ok())
-}
-
-fn pty_error(e: std::io::Error) -> KohError {
-    KohError::failed(format!("a pty: {e}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::task::Poll;
-    use tokio::io::ReadBuf;
-
-    /// A pty's end, for a test: `bytes` held by the kernel from `at` on, and then nothing,
-    /// ever; or, `flood`, always more, never waited for. Tokio sees `bytes` ready only after
-    /// `at`, as it sees a pty's late.
-    struct Fake {
-        at: Instant,
-        bytes: Vec<u8>,
-        flood: bool,
-    }
-
-    impl Reads for Fake {
-        fn read_now(&mut self, piece: &mut [u8]) -> std::io::Result<usize> {
-            if self.flood {
-                piece.fill(b'y');
-                return Ok(piece.len());
-            }
-            if Instant::now() < self.at || self.bytes.is_empty() {
-                return Err(std::io::ErrorKind::WouldBlock.into());
-            }
-            let n = self.bytes.len().min(piece.len());
-            piece[..n].copy_from_slice(&self.bytes.drain(..n).collect::<Vec<_>>());
-            Ok(n)
-        }
-    }
-
-    impl AsyncRead for Fake {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            // (Woken by the test's clock, which is the only thing that changes this.)
-            if !self.flood && Instant::now() <= self.at {
-                return Poll::Pending;
-            }
-            match self.read_now(buf.initialize_unfilled()) {
-                Ok(n) => buf.advance(n),
-                Err(_) => return Poll::Pending,
-            }
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    fn output(at: Instant, bytes: &[u8], flood: bool) -> Output<Fake> {
-        let bytes = bytes.to_vec();
-        let slave = std::fs::File::from(std::os::fd::OwnedFd::from(std::io::pipe().unwrap().1));
-        Output::new(Fake { at, bytes, flood }, slave)
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_quiet_pty_is_waited_on_until_its_programs_end_and_a_second_and_what_is_ready_then_read()
-     {
-        // A pty that has nothing until the deadline, and then its last word, which tokio does
-        // not yet see: that is read, and then the reading ends, at the deadline.
-        let end = Instant::now();
-        let mut output = output(end + LAST, b"last", false);
-        let mut piece = [0; 64];
-        assert_eq!(output.next(async {}, &mut piece).await, Some(4));
-        assert_eq!(&piece[..4], b"last");
-        assert_eq!(output.next(async {}, &mut piece).await, None);
-        assert_eq!(end.elapsed(), LAST);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_pty_that_is_always_ready_is_read_until_its_programs_end_and_last_bytes_more() {
-        // Its program has ended, and the pty is never without more: its end is still seen, and
-        // the reading ends once `LAST_BYTES` more were read.
-        let mut output = output(Instant::now(), b"", true);
-        let mut piece = vec![0; 8 << 10];
-        let mut read = 0;
-        while let Some(n) = output.next(async {}, &mut piece).await {
-            read += n;
-            assert!(read <= LAST_BYTES, "read on past the program's end");
-        }
-        assert_eq!(read, LAST_BYTES);
-    }
 }

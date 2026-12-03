@@ -31,10 +31,10 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::proto::{
-    Connect, MAX_CTRL, Reply, SessionInfo, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, recv_msg,
-    send_msg,
+    Connect, LAST_SCREEN, MAX_CTRL, Reply, SessionInfo, VIEW_CHUNK, VIEW_FRAME, ViewInput,
+    ViewOutput, ViewSize, recv_msg, send_msg,
 };
-use crate::server::{Pty, Start, code_of, spawn_pty};
+use crate::pty::{Pty, Start, code_of, spawn_pty};
 use crate::{Exit, KohError, Result, is_safe_name};
 
 /// What `koh serve` says first on a session's socket. A session answers each with a `Reply`;
@@ -377,16 +377,14 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
     let _ = fs::remove_file(path);
     shared.end(code);
     let _ = stop.send(());
-    // (Its name gone, each client attached has `DRAIN` to be sent the last screen and the code.)
+    // (Its name gone, each client attached has `LAST_SCREEN` to be sent the last screen and the
+    // code.)
     if let Ok(mut clients) = taking.await {
         let sent = async { while clients.join_next().await.is_some() {} };
-        let _ = tokio::time::timeout(DRAIN, sent).await;
+        let _ = tokio::time::timeout(LAST_SCREEN, sent).await;
     }
     Ok(())
 }
-
-/// How long a session whose program has ended waits for its clients to take the last of it.
-pub(crate) const DRAIN: Duration = Duration::from_secs(10);
 
 /// How many connections a session serves at once at most (`koh serve`'s each), attached or not.
 const CLIENTS: usize = 64;
@@ -603,7 +601,7 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
         loop {
             let (bytes, ended) = shared.take(id);
             if !bytes.is_empty() {
-                for piece in bytes.chunks(VIEW_FRAME - 16) {
+                for piece in bytes.chunks(VIEW_CHUNK) {
                     send_msg(&mut to, &ViewOutput::Bytes(piece.to_vec()), VIEW_FRAME).await?;
                 }
             } else if let Some(code) = ended {
@@ -636,7 +634,7 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
 mod tests {
     use super::*;
     use crate::proto::{decode, encode};
-    use crate::server::LAST;
+    use crate::pty::TAIL;
     use std::io::{Read as _, Write as _};
 
     /// A new folder of the temporary folder's, short enough for sockets; gone when dropped.
@@ -971,7 +969,7 @@ mod tests {
         killed(group);
         let (code, screen) = quiet.expect("a session ended within 10 s of its program");
         // (Elsewhere, the pty may be closed at once: see `Output`.)
-        assert!(took >= LAST || !cfg!(target_os = "linux"), "{took:?}");
+        assert!(took >= TAIL || !cfg!(target_os = "linux"), "{took:?}");
         assert!(
             code == 3 && screen.starts_with("the-last-screen"),
             "{code} {screen:?}"

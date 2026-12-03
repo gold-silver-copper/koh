@@ -90,23 +90,14 @@ async fn run(args: Vec<String>) -> Result<Exit> {
     }
 }
 
-fn parse_role(s: &str) -> Result<Role> {
-    match s {
-        "client" => Ok(Role::Client),
-        "server" => Ok(Role::Server),
-        _ => Err(KohError::usage(format!(
-            "role must be `client` or `server`, got {s:?}"
-        ))),
-    }
-}
-
 fn cmd_id(args: &[String]) -> Result<Exit> {
     let (mut role, mut key_file) = (Role::Client, None::<PathBuf>);
     let mut i = 0;
     while let Some(a) = args.get(i).map(String::as_str) {
         match a {
             "--key-file" => key_file = Some(PathBuf::from(take_opt(args, &mut i, a)?)),
-            "client" | "server" => role = parse_role(a)?,
+            "client" => role = Role::Client,
+            "server" => role = Role::Server,
             _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
         }
         i += 1;
@@ -128,7 +119,8 @@ fn cmd_key(args: &[String]) -> Result<Exit> {
         match a {
             "--yes" => yes = true,
             "--key-file" => key_file = Some(PathBuf::from(take_opt(args, &mut i, a)?)),
-            "client" | "server" => role = parse_role(a)?,
+            "client" => role = Role::Client,
+            "server" => role = Role::Server,
             _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
         }
         i += 1;
@@ -210,31 +202,6 @@ fn parse_dial_args(
     Ok((opts, argv))
 }
 
-fn sh_argv(line: String) -> Vec<String> {
-    vec!["/bin/sh".into(), "-c".into(), "--".into(), line]
-}
-
-fn finish_argv(sh_line: Option<String>, argv: Vec<String>, missing: &str) -> Result<Vec<String>> {
-    match sh_line {
-        Some(line) => Ok(sh_argv(line)),
-        None if !argv.is_empty() => Ok(argv),
-        None => Err(KohError::usage(missing)),
-    }
-}
-
-async fn run_exec(
-    server: &str,
-    opts: &DialOptions,
-    argv: Vec<String>,
-    cwd: Option<String>,
-) -> Result<Exit> {
-    let client = Client::connect(server, opts).await?;
-    let code = client.exec(argv, cwd).await;
-    client.close().await;
-    let code = code?;
-    Ok(Exit(u8::try_from(code).unwrap_or(1)))
-}
-
 async fn cmd_exec(args: &[String]) -> Result<Exit> {
     let (mut server, mut cwd, mut sh_line) = (None, None, None);
     let (opts, argv) = parse_dial_args(args, true, |a, args, i| {
@@ -248,12 +215,18 @@ async fn cmd_exec(args: &[String]) -> Result<Exit> {
     })?;
     let server =
         server.ok_or_else(|| KohError::usage("usage: koh exec SERVER [-C DIR] -- PROG ARG..."))?;
-    let argv = finish_argv(
-        sh_line,
-        argv,
-        "missing command (use `-- PROG ...` or `--sh 'LINE'`)",
-    )?;
-    run_exec(&server, &opts, argv, cwd).await
+    let argv = match sh_line {
+        Some(line) => vec!["/bin/sh".into(), "-c".into(), "--".into(), line],
+        None if !argv.is_empty() => argv,
+        None => {
+            let missing = "missing command (use `-- PROG ...` or `--sh 'LINE'`)";
+            return Err(KohError::usage(missing));
+        }
+    };
+    let client = Client::connect(&server, &opts).await?;
+    let code = client.exec(argv, cwd).await;
+    client.close().await;
+    Ok(Exit(u8::try_from(code?).unwrap_or(1)))
 }
 
 /// `koh connect`.
@@ -288,13 +261,13 @@ async fn cmd_session(args: &[String], output: bool) -> Result<Exit> {
         }
         Ok(())
     })?;
-    let req = match (server.is_some(), session) {
-        (true, None) if !output => Request::Sessions,
-        (true, Some(session)) => Request::Output { session },
+    let (server, req) = match (server, session) {
+        (Some(server), None) if !output => (server, Request::Sessions),
+        (Some(server), Some(session)) => (server, Request::Output { session }),
         _ if output => return Err(KohError::usage("usage: koh output SERVER --session NAME")),
         _ => return Err(KohError::usage("usage: koh sessions SERVER")),
     };
-    let client = Client::connect(server.as_deref().unwrap_or_default(), &opts).await?;
+    let client = Client::connect(&server, &opts).await?;
     let said = async {
         let (_send, mut recv) = client.request(&req).await?;
         let mut out = std::io::stdout().lock();

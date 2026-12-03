@@ -22,9 +22,8 @@ use std::time::Duration;
 
 use fux_vt::{Frame, Term};
 use iroh::endpoint::{RecvStream, SendStream};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
@@ -32,8 +31,8 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::proto::{
-    Connect, MAX_CTRL, Reply, SessionInfo, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, decode,
-    encode, send_msg,
+    Connect, MAX_CTRL, Reply, SessionInfo, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, recv_msg,
+    send_msg,
 };
 use crate::server::{Pty, Start, code_of, spawn_pty};
 use crate::{Exit, KohError, Result, is_safe_name};
@@ -113,30 +112,6 @@ fn early(path: &Path, name: &str) -> PathBuf {
     path.with_file_name(format!(". {name}"))
 }
 
-async fn put<T: Serialize>(
-    to: &mut (impl AsyncWrite + Unpin),
-    value: &T,
-    max: usize,
-) -> Result<()> {
-    let body = encode(value, max)?;
-    let length = u32::try_from(body.len()).unwrap_or(u32::MAX).to_be_bytes();
-    let written = to.write_all(&[&length[..], &body].concat()).await;
-    written.map_err(|e| KohError::unreachable(format!("a session's socket: {e}")))
-}
-
-async fn get<T: DeserializeOwned>(from: &mut (impl AsyncRead + Unpin), max: usize) -> Result<T> {
-    let lost = |e: std::io::Error| KohError::unreachable(format!("a session's socket: {e}"));
-    let mut length = [0; 4];
-    from.read_exact(&mut length).await.map_err(lost)?;
-    let length = usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
-    if length > max {
-        return Err(KohError::failed("a session's message is over its bound"));
-    }
-    let mut body = vec![0; length];
-    from.read_exact(&mut body).await.map_err(lost)?;
-    decode(&body, max)
-}
-
 /// The session `name` asked `hello`, once it said yes. With `launch` (what a client asked to
 /// run, and the server's shell) and no session of that name living, it is started first.
 async fn open(name: &str, hello: Hello, launch: Option<(Connect, &str)>) -> Result<UnixStream> {
@@ -152,8 +127,10 @@ async fn open(name: &str, hello: Hello, launch: Option<(Connect, &str)>) -> Resu
             return Err(KohError::new(Exit::NOT_FOUND, none));
         }
     };
-    put(&mut sock, &hello, MAX_CTRL).await?;
-    get::<Reply>(&mut sock, MAX_CTRL).await?.into_result()?;
+    send_msg(&mut sock, &hello, MAX_CTRL).await?;
+    recv_msg::<Reply>(&mut sock, MAX_CTRL)
+        .await?
+        .into_result()?;
     Ok(sock)
 }
 
@@ -288,7 +265,7 @@ pub(crate) async fn list() -> Result<Vec<SessionInfo>> {
     let mut list = Vec::new();
     for name in names {
         if let Ok(mut sock) = open(&name, Hello::Info, None).await
-            && let Ok(attached) = get(&mut sock, MAX_CTRL).await
+            && let Ok(attached) = recv_msg(&mut sock, MAX_CTRL).await
         {
             list.push(SessionInfo { name, attached });
         }
@@ -298,7 +275,7 @@ pub(crate) async fn list() -> Result<Vec<SessionInfo>> {
 
 /// The text of a session's screen.
 pub(crate) async fn screen(name: &str) -> Result<String> {
-    get(&mut open(name, Hello::Screen, None).await?, MAX_CTRL).await
+    recv_msg(&mut open(name, Hello::Screen, None).await?, MAX_CTRL).await
 }
 
 /// `koh hold NAME`: a session, on the socket that is its standard input (bound as `early`'s,
@@ -328,7 +305,7 @@ pub async fn hold(name: &str) -> Result<()> {
 async fn run(listener: UnixListener, path: &Path) -> Result<()> {
     let lost = |e: std::io::Error| KohError::failed(format!("a session's socket: {e}"));
     let (mut first, _) = listener.accept().await.map_err(lost)?;
-    let Hello::Start(start) = get(&mut first, MAX_CTRL).await? else {
+    let Hello::Start(start) = recv_msg(&mut first, MAX_CTRL).await? else {
         return Err(KohError::usage("a session starts with its program"));
     };
     let Pty {
@@ -339,7 +316,7 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
     } = match spawn_pty(&start) {
         Ok(pty) => pty,
         Err(e) => {
-            let _ = put(&mut first, &Reply::from_err(&e), MAX_CTRL).await;
+            let _ = send_msg(&mut first, &Reply::from_err(&e), MAX_CTRL).await;
             return Err(e);
         }
     };
@@ -591,7 +568,7 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
     let (mut from, mut to) = sock.into_split();
     let hello = match hello {
         Some(hello) => hello,
-        None => match tokio::time::timeout(HELLO_WAIT, get(&mut from, MAX_CTRL)).await {
+        None => match tokio::time::timeout(HELLO_WAIT, recv_msg(&mut from, MAX_CTRL)).await {
             Ok(Ok(hello)) => hello,
             _ => return,
         },
@@ -607,18 +584,18 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
                 let files = fux_vt::files::render(&state.term, alt);
                 files.map(|files| files.screen).unwrap_or_default()
             };
-            let _ = put(&mut to, &Reply::Ok, MAX_CTRL).await;
-            let _ = put(&mut to, &screen, MAX_CTRL).await;
+            let _ = send_msg(&mut to, &Reply::Ok, MAX_CTRL).await;
+            let _ = send_msg(&mut to, &screen, MAX_CTRL).await;
             return;
         }
         Hello::Info => {
             let attached = u32::try_from(shared.lock().outs.len()).unwrap_or(u32::MAX);
-            let _ = put(&mut to, &Reply::Ok, MAX_CTRL).await;
-            let _ = put(&mut to, &attached, MAX_CTRL).await;
+            let _ = send_msg(&mut to, &Reply::Ok, MAX_CTRL).await;
+            let _ = send_msg(&mut to, &attached, MAX_CTRL).await;
             return;
         }
     };
-    if put(&mut to, &Reply::Ok, MAX_CTRL).await.is_err() {
+    if send_msg(&mut to, &Reply::Ok, MAX_CTRL).await.is_err() {
         return;
     }
     let (id, wake) = shared.attach(size);
@@ -627,10 +604,10 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
             let (bytes, ended) = shared.take(id);
             if !bytes.is_empty() {
                 for piece in bytes.chunks(VIEW_FRAME - 16) {
-                    put(&mut to, &ViewOutput::Bytes(piece.to_vec()), VIEW_FRAME).await?;
+                    send_msg(&mut to, &ViewOutput::Bytes(piece.to_vec()), VIEW_FRAME).await?;
                 }
             } else if let Some(code) = ended {
-                return put(&mut to, &ViewOutput::Exit(code), VIEW_FRAME).await;
+                return send_msg(&mut to, &ViewOutput::Exit(code), VIEW_FRAME).await;
             } else {
                 wake.notified().await;
             }
@@ -639,13 +616,12 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
     // (What is typed once the program has ended is dropped: this client is still to be sent the
     // last of it.)
     let typed = async {
-        loop {
-            match get(&mut from, VIEW_FRAME).await {
-                Ok(ViewInput::Bytes(bytes)) => {
+        while let Ok(input) = recv_msg(&mut from, VIEW_FRAME).await {
+            match input {
+                ViewInput::Bytes(bytes) => {
                     let _ = shared.writes.lock().await.write_all(&bytes).await;
                 }
-                Ok(ViewInput::Resize(size)) => shared.resize(id, size),
-                Err(_) => break,
+                ViewInput::Resize(size) => shared.resize(id, size),
             }
         }
     };
@@ -659,6 +635,7 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::{decode, encode};
     use crate::server::LAST;
     use std::io::{Read as _, Write as _};
 
@@ -690,8 +667,8 @@ mod tests {
             Screen,
             Info,
         }
-        let said = |hello: &Hello| encode(hello, MAX_CTRL).unwrap();
-        let old = |hello: &Old| encode(hello, MAX_CTRL).unwrap();
+        let said = |hello: &Hello| encode(hello, MAX_CTRL).unwrap().split_off(4);
+        let old = |hello: &Old| encode(hello, MAX_CTRL).unwrap().split_off(4);
         assert!(decode::<Old>(&said(&Hello::Frames(size(80, 24))), MAX_CTRL).is_err());
         let attach = decode::<Hello>(&old(&Old::Attach(size(80, 24))), MAX_CTRL);
         assert!(matches!(attach, Ok(Hello::Bytes(_))));
@@ -874,19 +851,19 @@ mod tests {
             create: true,
         };
         let start = Start::of(asked, "/bin/sh").unwrap();
-        put(&mut sock, &Hello::Start(start), MAX_CTRL)
+        send_msg(&mut sock, &Hello::Start(start), MAX_CTRL)
             .await
             .unwrap();
         let held = tokio::spawn({
             let path = path.to_path_buf();
             async move { run(listener, &path).await }
         });
-        let reply = get::<Reply>(&mut sock, MAX_CTRL).await.unwrap();
+        let reply = recv_msg::<Reply>(&mut sock, MAX_CTRL).await.unwrap();
         reply.into_result().unwrap();
         begun();
         let mut term = Term::new(80, 24);
         let code = loop {
-            match get(&mut sock, VIEW_FRAME).await.unwrap() {
+            match recv_msg(&mut sock, VIEW_FRAME).await.unwrap() {
                 ViewOutput::Bytes(bytes) => term.feed(&bytes),
                 ViewOutput::Exit(code) => break code,
             }
@@ -932,8 +909,7 @@ mod tests {
                 let held: Vec<_> = (0..CLIENTS + 36).filter_map(|_| connect().ok()).collect();
                 std::thread::sleep(Duration::from_millis(200));
                 drop(held);
-                let info = encode(&Hello::Info, MAX_CTRL).unwrap();
-                let asked = [&(info.len() as u32).to_be_bytes()[..], &info].concat();
+                let asked = encode(&Hello::Info, MAX_CTRL).unwrap();
                 let ask = || {
                     let Ok(mut sock) = connect() else {
                         return false;

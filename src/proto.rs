@@ -1,9 +1,9 @@
 //! Wire protocol for koh/24 over iroh QUIC bidirectional streams.
 //! Every message is length-prefixed (`u32` big-endian) postcard with strict byte bounds.
 
-use iroh::endpoint::{RecvStream, SendStream};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::{Exit, KohError, Result};
 
@@ -161,17 +161,19 @@ pub enum ViewOutput {
     Exit(i32),
 }
 
-/// A message as it is sent, without its length: refused when it is longer than `max`.
+/// A message as it is sent, its length first (`u32` big-endian): refused when it is longer than
+/// `max`.
 pub fn encode<T: Serialize>(value: &T, max: usize) -> Result<Vec<u8>> {
-    let bytes =
-        postcard::to_allocvec(value).map_err(|e| KohError::internal(format!("encode: {e}")))?;
-    if bytes.len() > max {
-        return Err(KohError::internal(format!(
-            "message exceeds bound ({} > {max})",
-            bytes.len()
-        )));
+    let mut framed = postcard::to_extend(value, vec![0; 4])
+        .map_err(|e| KohError::internal(format!("encode: {e}")))?;
+    let len = framed.len().saturating_sub(4);
+    let prefix = u32::try_from(len).ok().filter(|_| len <= max);
+    let prefix = prefix
+        .ok_or_else(|| KohError::internal(format!("message exceeds bound ({len} > {max})")))?;
+    if let Some(head) = framed.get_mut(..4) {
+        head.copy_from_slice(&prefix.to_be_bytes());
     }
-    Ok(bytes)
+    Ok(framed)
 }
 
 /// The message `bytes` are, and are all of: nothing may follow it, and it is no longer than `max`.
@@ -189,44 +191,34 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8], max: usize) -> Result<T> {
     }
 }
 
-/// Write one length-prefixed frame whose body is already encoded.
-pub async fn send_frame(stream: &mut SendStream, bytes: &[u8]) -> Result<()> {
-    let len = u32::try_from(bytes.len()).map_err(|_| KohError::internal("message too large"))?;
-    stream
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(|e| KohError::unreachable(format!("write length: {e}")))?;
-    stream
-        .write_all(bytes)
-        .await
-        .map_err(|e| KohError::unreachable(format!("write body: {e}")))?;
-    Ok(())
+/// Write one message as `encode` made it, in one write.
+pub async fn send_frame(stream: &mut (impl AsyncWrite + Unpin), framed: &[u8]) -> Result<()> {
+    let written = stream.write_all(framed).await;
+    written.map_err(|e| KohError::unreachable(format!("write: {e}")))
 }
 
 /// Encode and write one length-prefixed postcard frame.
-pub async fn send_msg<T: Serialize>(stream: &mut SendStream, value: &T, max: usize) -> Result<()> {
+pub async fn send_msg<T: Serialize>(
+    stream: &mut (impl AsyncWrite + Unpin),
+    value: &T,
+    max: usize,
+) -> Result<()> {
     send_frame(stream, &encode(value, max)?).await
 }
 
-/// Read and decode one length-prefixed postcard frame, returning `Ok(None)` on clean EOF.
+/// Read and decode one length-prefixed postcard frame, returning `Ok(None)` on clean EOF (a
+/// read of none: iroh's stream gives that once it was finished and all of it read).
 pub async fn recv_msg_opt<T: DeserializeOwned>(
-    stream: &mut RecvStream,
+    stream: &mut (impl AsyncRead + Unpin),
     max: usize,
 ) -> Result<Option<T>> {
     let mut prefix = [0u8; 4];
     let mut read = 0usize;
-    while read < 4 {
-        let Some(slice) = prefix.get_mut(read..) else {
-            break;
-        };
+    while let Some(slice) = prefix.get_mut(read..).filter(|slice| !slice.is_empty()) {
         match stream.read(slice).await {
-            Ok(Some(0)) | Ok(None) => {
-                if read == 0 {
-                    return Ok(None);
-                }
-                return Err(KohError::unreachable("unexpected EOF reading frame length"));
-            }
-            Ok(Some(n)) => read += n,
+            Ok(0) if read == 0 => return Ok(None),
+            Ok(0) => return Err(KohError::unreachable("unexpected EOF reading frame length")),
+            Ok(n) => read += n,
             Err(e) => return Err(KohError::unreachable(format!("read length: {e}"))),
         }
     }
@@ -245,7 +237,10 @@ pub async fn recv_msg_opt<T: DeserializeOwned>(
 }
 
 /// Read and decode one required frame.
-pub async fn recv_msg<T: DeserializeOwned>(stream: &mut RecvStream, max: usize) -> Result<T> {
+pub async fn recv_msg<T: DeserializeOwned>(
+    stream: &mut (impl AsyncRead + Unpin),
+    max: usize,
+) -> Result<T> {
     recv_msg_opt(stream, max)
         .await?
         .ok_or_else(|| KohError::unreachable("connection closed before response"))

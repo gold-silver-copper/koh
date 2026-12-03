@@ -255,6 +255,14 @@ pub(crate) fn code_of(status: std::process::ExitStatus) -> i32 {
         .unwrap_or(1)
 }
 
+/// A program's end, as its `wait` saw it: its code; or, not waited on, a failure (1) and why.
+pub(crate) fn reaped(wait: std::io::Result<std::process::ExitStatus>) -> (i32, Option<String>) {
+    match wait {
+        Ok(status) => (code_of(status), None),
+        Err(e) => (1, Some(format!("koh: the program's wait failed: {e}"))),
+    }
+}
+
 /// A program that did not start, as `what`: not found (127), or that cannot be started (126).
 pub(crate) fn spawn_error(what: &str) -> impl FnOnce(std::io::Error) -> KohError {
     move |e| {
@@ -326,6 +334,15 @@ mod tests {
         let bytes = bytes.to_vec();
         let slave = std::fs::File::from(std::os::fd::OwnedFd::from(std::io::pipe().unwrap().1));
         Output::new(Fake { at, bytes, flood }, slave)
+    }
+
+    #[test]
+    fn a_wait_that_fails_is_a_failure_that_says_why_not_a_hang_up() {
+        let (code, said) = reaped(Err(std::io::Error::other("synthetic wait failure")));
+        assert_eq!(code, 1);
+        assert!(said.is_some_and(|said| said.contains("synthetic wait failure")));
+        let status = std::process::ExitStatus::from_raw(3 << 8);
+        assert_eq!(reaped(Ok(status)), (3, None));
     }
 
     #[tokio::test(start_paused = true)]

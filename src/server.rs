@@ -24,7 +24,7 @@ use crate::proto::{
     CloseCode, ExecServerMsg, LAST_SCREEN, MAX_CHUNK, MAX_CTRL, Reply, Request, VIEW_FRAME,
     ViewInput, ViewOutput, recv_msg, send_msg,
 };
-use crate::pty::{Pty, Start, check_cmd, code_of, resolve_cwd, spawn_error, spawn_pty};
+use crate::pty::{Pty, Start, check_cmd, reaped, resolve_cwd, spawn_error, spawn_pty};
 use crate::{KohError, Result, after, session};
 
 pub struct ServeOptions {
@@ -377,15 +377,20 @@ async fn handle_exec(
                 send_msg(send, &msg, MAX_CHUNK).await.ok()?;
             }
         }
-        Some(code_of(child.wait().await.ok()?))
+        Some(reaped(child.wait().await))
     };
     let done = tokio::select! {
         _ = stopped => None,
         done = output => done,
         () = input => None,
     };
-    if let Some(code) = done {
-        let _ = send_msg(send, &ExecServerMsg::Exit(code), MAX_CTRL).await;
+    if let Some((code, why)) = done {
+        let said = why.map(|why| ExecServerMsg::Stderr(format!("{why}\n").into_bytes()));
+        for msg in said.into_iter().chain([ExecServerMsg::Exit(code)]) {
+            if send_msg(send, &msg, MAX_CTRL).await.is_err() {
+                break;
+            }
+        }
     } else {
         hang_up(pgid, &mut child).await;
     }
@@ -442,17 +447,24 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
     let mut until = None;
     let drawn = async {
         let mut piece = vec![0; 8 << 10];
+        let mut status = None;
+        let mut reap = async || {
+            if status.is_none() {
+                status = Some(child.wait().await);
+            }
+        };
         loop {
-            let next = output.next(child.wait(), &mut piece).await;
+            let next = output.next(reap(), &mut piece).await;
             until = until.or(output.ended().map(|at| at + LAST_SCREEN));
             let Some(read) = next else { break };
             let bytes = ViewOutput::Bytes(read);
             let sent = send_msg(send, &bytes, VIEW_FRAME);
-            if !sent_by(sent, &mut child, &mut until).await {
+            if !sent_by(sent, reap(), &mut until).await {
                 return None;
             }
         }
-        child.wait().await.ok()
+        reap().await;
+        status
     };
     // (What is typed, or a size, that the pty does not take is dropped: once the program has
     // ended it takes nothing, and the client is still to be sent the last of it. This ends with
@@ -503,16 +515,19 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
         return Ok(());
     };
     let until = until.unwrap_or_else(|| Instant::now() + LAST_SCREEN);
-    let exit = ViewOutput::<&[u8]>::Exit(code_of(status));
+    // (Why it was not waited on is logged: the terminal's bytes are the program's.)
+    let (code, why) = reaped(status);
+    let _ = why.map_or(Ok(()), |why| writeln!(std::io::stderr(), "{why}"));
+    let exit = ViewOutput::<&[u8]>::Exit(code);
     let _ = timeout_at(until, send_msg(send, &exit, VIEW_FRAME)).await;
     Ok(())
 }
 
-/// Whether `sent` was sent: once `child`'s end was first seen, by `until`, `LAST_SCREEN` after then
+/// Whether `sent` was sent: once `ended` was first seen, by `until`, `LAST_SCREEN` after then
 /// (set here if it ends while this is sent).
 async fn sent_by(
     sent: impl Future<Output = Result<()>>,
-    child: &mut tokio::process::Child,
+    ended: impl Future<Output = ()>,
     until: &mut Option<Instant>,
 ) -> bool {
     let mut sent = pin!(sent);
@@ -521,7 +536,7 @@ async fn sent_by(
         None => tokio::select! {
             biased;
             sent = &mut sent => return sent.is_ok(),
-            _ = child.wait() => *until.insert(Instant::now() + LAST_SCREEN),
+            () = ended => *until.insert(Instant::now() + LAST_SCREEN),
         },
     };
     timeout_at(by, sent).await.is_ok_and(|sent| sent.is_ok())

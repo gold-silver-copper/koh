@@ -1,6 +1,7 @@
 //! Client operations for koh: exec, and `koh connect`, which runs a program on a pty of the
 //! server's: it writes what that draws to its terminal and sends what is typed there.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{IsTerminal as _, Read as _, Write};
@@ -506,8 +507,8 @@ struct Console {
     /// What is typed, a read at a time; closed when the terminal is. The thread that reads it
     /// ends, and lets the terminal go, when what wakes it (`wake`) is let go of.
     typed: mpsc::Receiver<Vec<u8>>,
-    wake: Option<std::io::PipeWriter>,
-    reader: Option<std::thread::JoinHandle<()>>,
+    wake: std::io::PipeWriter,
+    reader: std::thread::JoinHandle<()>,
     /// What is written, in order; the thread that writes it (`write_terminal`), until this is
     /// closed; and whether koh is leaving, which a session's drawing is given up for.
     out: mpsc::Sender<Put>,
@@ -709,13 +710,8 @@ struct Pushed {
 
 impl Pushed {
     fn saw(&mut self, piece: &[u8]) {
-        let joined;
-        let mut rest = if self.cut.is_empty() {
-            piece
-        } else {
-            joined = [std::mem::take(&mut self.cut).as_slice(), piece].concat();
-            joined.as_slice()
-        };
+        let joined = after(&mut self.cut, piece);
+        let mut rest = &*joined;
         while let Some(at) = rest.iter().position(|&b| b == 0x1b) {
             let sequence = rest.get(at..).unwrap_or_default();
             rest = sequence.get(1..).unwrap_or_default();
@@ -760,6 +756,17 @@ impl Pushed {
                 self.alt = last == b'h';
             }
             _ => {}
+        }
+    }
+}
+
+/// `piece` after what was `cut` before it, which is taken: `piece` itself when that is nothing.
+fn after<'a>(cut: &mut Vec<u8>, piece: &'a [u8]) -> Cow<'a, [u8]> {
+    match std::mem::take(cut) {
+        cut if cut.is_empty() => Cow::Borrowed(piece),
+        mut cut => {
+            cut.extend_from_slice(piece);
+            Cow::Owned(cut)
         }
     }
 }
@@ -809,8 +816,8 @@ impl Console {
             raw,
             tty,
             typed,
-            wake: Some(wake),
-            reader: Some(reader),
+            wake,
+            reader,
             out,
             writer,
             leaving,
@@ -867,11 +874,9 @@ impl Console {
         };
         tokio::select! { () = written => {}, () = bound => {} }
         // (The reader is woken, and has the terminal no more: what is typed next is not koh's.)
-        self.wake = None;
+        drop(self.wake);
         self.typed.close();
-        if let Some(reader) = self.reader.take() {
-            let _ = tokio::task::spawn_blocking(move || reader.join()).await;
-        }
+        let _ = tokio::task::spawn_blocking(move || self.reader.join()).await;
         drop(self.raw);
     }
 
@@ -928,7 +933,7 @@ impl Console {
                     }
                     next = keys.next(typed) => match next {
                         Ok(bytes) => ViewInput::Bytes(bytes),
-                        Err(code) => return Ok(Some(code)),
+                        Err(code) => return code,
                     }
                 };
                 // (A stream that takes no more has ended: how, is for what is read of it to say.
@@ -938,17 +943,16 @@ impl Console {
                 }
             }
         };
-        let (ended, left) = tokio::select! {
-            ended = draws => (ended, false),
-            ended = types => (ended, true),
-        };
-        // koh leaves on a link that lives (its key was typed, or the terminal is closed): what
-        // was typed before that is sent first, and nothing the link says meanwhile undoes the
-        // leaving.
-        if let (Ok(Some(_)), true) = (&ended, left) {
-            keys.last(send, recv).await;
+        tokio::select! {
+            ended = draws => ended,
+            // koh leaves on a link that lives (its key was typed, or the terminal is closed):
+            // what was typed before that is sent first, and nothing the link says meanwhile
+            // undoes the leaving.
+            code = types => {
+                keys.last(send, recv).await;
+                Ok(Some(code))
+            }
         }
-        ended
     }
 }
 
@@ -1015,7 +1019,7 @@ impl Keys {
                 }
             }
         }
-        let raw = [std::mem::take(&mut self.raw).as_slice(), typed].concat();
+        let raw = after(&mut self.raw, typed);
         while let Some(rest) = raw.get(at..).filter(|rest| !rest.is_empty()) {
             if self.pasting {
                 let end = rest.windows(END.len()).position(|mark| mark == END);
@@ -1120,7 +1124,8 @@ impl Keys {
                 self.held -= message.len();
                 return Ok(message);
             }
-            let due = self.last.map(|last| last + Duration::from_millis(10));
+            let due = self.last.filter(|_| !self.raw.is_empty());
+            let due = due.map(|last| last + Duration::from_millis(10));
             let ends = tokio::select! {
                 more = typed.recv() => self.take(&more.ok_or(0)?, false, false),
                 () = async { tokio::time::sleep_until(due.unwrap_or_else(Timer::now)).await }, if due.is_some() => {

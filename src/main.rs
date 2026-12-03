@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::Write as _;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -53,11 +54,15 @@ fn report_err(err: &KohError) {
     let _ = writeln!(std::io::stderr(), "koh: {}", err.message);
 }
 
-fn take_opt(args: &[String], i: &mut usize, flag: &str) -> Result<String> {
-    *i += 1;
-    args.get(*i)
-        .cloned()
-        .ok_or_else(|| KohError::usage(format!("{flag} requires a value")))
+/// The value of `flag`, the next word.
+fn value(words: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<String> {
+    let value = words.next().cloned();
+    value.ok_or_else(|| KohError::usage(format!("{flag} requires a value")))
+}
+
+fn direct(value: &str) -> Result<SocketAddr> {
+    let bad = |e: std::net::AddrParseError| KohError::usage(format!("bad --direct: {e}"));
+    value.parse().map_err(bad)
 }
 
 async fn run(args: Vec<String>) -> Result<Exit> {
@@ -90,41 +95,35 @@ async fn run(args: Vec<String>) -> Result<Exit> {
     }
 }
 
-fn cmd_id(args: &[String]) -> Result<Exit> {
-    let (mut role, mut key_file) = (Role::Client, None::<PathBuf>);
-    let mut i = 0;
-    while let Some(a) = args.get(i).map(String::as_str) {
-        match a {
-            "--key-file" => key_file = Some(PathBuf::from(take_opt(args, &mut i, a)?)),
+/// `[client|server] [--key-file FILE]`, and `--yes` for a `reset`.
+fn key_args(args: &[String], reset: bool) -> Result<(Role, Option<PathBuf>, bool)> {
+    let (mut role, mut key_file, mut yes, mut words) = (Role::Client, None, false, args.iter());
+    while let Some(a) = words.next() {
+        match a.as_str() {
+            "--key-file" => key_file = Some(value(&mut words, a)?.into()),
+            "--yes" if reset => yes = true,
             "client" => role = Role::Client,
             "server" => role = Role::Server,
             _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
         }
-        i += 1;
     }
+    Ok((role, key_file, yes))
+}
+
+fn cmd_id(args: &[String]) -> Result<Exit> {
+    let (role, key_file, _) = key_args(args, false)?;
     let key = load_or_create_key(role, key_file.as_deref())?;
     let _ = writeln!(std::io::stdout(), "{}", key.public());
     Ok(Exit::OK)
 }
 
 fn cmd_key(args: &[String]) -> Result<Exit> {
-    if args.first().map(String::as_str) != Some("reset") {
+    let Some((_, args)) = args.split_first().filter(|(first, _)| *first == "reset") else {
         return Err(KohError::usage(
             "usage: koh key reset [client|server] --yes",
         ));
-    }
-    let (mut role, mut yes, mut key_file) = (Role::Client, false, None::<PathBuf>);
-    let mut i = 1;
-    while let Some(a) = args.get(i).map(String::as_str) {
-        match a {
-            "--yes" => yes = true,
-            "--key-file" => key_file = Some(PathBuf::from(take_opt(args, &mut i, a)?)),
-            "client" => role = Role::Client,
-            "server" => role = Role::Server,
-            _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
-        }
-        i += 1;
-    }
+    };
+    let (role, key_file, yes) = key_args(args, true)?;
     if !yes {
         return Err(KohError::usage("refusing to delete key without --yes"));
     }
@@ -133,86 +132,56 @@ fn cmd_key(args: &[String]) -> Result<Exit> {
 }
 
 async fn cmd_serve(args: &[String]) -> Result<Exit> {
-    let mut opts = ServeOptions::default();
-    let mut i = 0;
-    while let Some(a) = args.get(i).map(String::as_str) {
-        match a {
-            "--key-file" => opts.key_file = Some(PathBuf::from(take_opt(args, &mut i, a)?)),
-            "--direct" => {
-                let v = take_opt(args, &mut i, a)?;
-                opts.direct = Some(
-                    v.parse()
-                        .map_err(|e| KohError::usage(format!("bad --direct: {e}")))?,
-                );
-            }
-            "--allow" => opts
-                .allow
-                .push(parse_endpoint_id(&take_opt(args, &mut i, a)?)?),
-            "--shell" => opts.shell = Some(take_opt(args, &mut i, a)?),
+    let (mut opts, mut words) = (ServeOptions::default(), args.iter());
+    while let Some(a) = words.next() {
+        match a.as_str() {
+            "--key-file" => opts.key_file = Some(value(&mut words, a)?.into()),
+            "--direct" => opts.direct = Some(direct(&value(&mut words, a)?)?),
+            "--allow" => opts.allow.push(parse_endpoint_id(&value(&mut words, a)?)?),
+            "--shell" => opts.shell = Some(value(&mut words, a)?),
             "--no-relay" => opts.disable_relay = true,
+            // (A value that is no number is out of the range too, and is told the same.)
             "--max-connections" => {
-                // (A value that is no number is out of the range too, and is told the same.)
-                opts.max_connections = cap(a, take_opt(args, &mut i, a)?.parse().unwrap_or(0))?;
+                opts.max_connections = cap(a, value(&mut words, a)?.parse().unwrap_or(0))?;
             }
             _ => return Err(KohError::usage(format!("unexpected serve flag {a:?}"))),
         }
-        i += 1;
     }
     run_serve(opts).await?;
     Ok(Exit::OK)
 }
 
-fn parse_common_dial(args: &[String], i: &mut usize, opts: &mut DialOptions) -> Result<bool> {
-    let Some(a) = args.get(*i).map(String::as_str) else {
-        return Ok(false);
-    };
-    match a {
-        "--key-file" => opts.key_file = Some(PathBuf::from(take_opt(args, i, a)?)),
-        "--direct" => {
-            let v = take_opt(args, i, a)?;
-            opts.direct = Some(
-                v.parse()
-                    .map_err(|e| KohError::usage(format!("bad --direct: {e}")))?,
-            );
-        }
-        "--relay-url" => opts.relay = Some(parse_relay_url(&take_opt(args, i, a)?)?),
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-fn parse_dial_args(
+/// A command that dials a server: its dialling flags, its server (the first word that is no
+/// flag), each of its own `flags` (by its names, with a value), and with `dashes` the words after
+/// `--` (the program's). Any other word is unexpected, as `what`'s argument.
+fn dial(
     args: &[String],
-    allow_dash_dash: bool,
-    mut on_arg: impl FnMut(&str, &[String], &mut usize) -> Result<()>,
-) -> Result<(DialOptions, Vec<String>)> {
-    let mut opts = DialOptions::default();
-    let mut argv = Vec::new();
-    let mut i = 0;
-    while let Some(a) = args.get(i).map(String::as_str) {
-        if allow_dash_dash && a == "--" {
-            argv.extend_from_slice(args.get(i + 1..).unwrap_or_default());
-            break;
+    what: &str,
+    dashes: bool,
+    flags: &mut [(&[&str], &mut Option<String>)],
+) -> Result<(Option<String>, DialOptions, Vec<String>)> {
+    let (mut server, mut opts, mut words) = (None, DialOptions::default(), args.iter());
+    while let Some(a) = words.next() {
+        let flag = flags
+            .iter_mut()
+            .find(|(names, _)| names.contains(&a.as_str()));
+        match (a.as_str(), flag) {
+            ("--", _) if dashes => return Ok((server, opts, words.cloned().collect())),
+            ("--key-file", _) => opts.key_file = Some(value(&mut words, a)?.into()),
+            ("--direct", _) => opts.direct = Some(direct(&value(&mut words, a)?)?),
+            ("--relay-url", _) => opts.relay = Some(parse_relay_url(&value(&mut words, a)?)?),
+            (_, Some((_, slot))) => **slot = Some(value(&mut words, a)?),
+            _ if server.is_none() && !a.starts_with('-') => server = Some(a.clone()),
+            _ => return Err(KohError::usage(format!("unexpected {what}argument {a:?}"))),
         }
-        if !parse_common_dial(args, &mut i, &mut opts)? {
-            on_arg(a, args, &mut i)?;
-        }
-        i += 1;
     }
-    Ok((opts, argv))
+    Ok((server, opts, Vec::new()))
 }
 
 async fn cmd_exec(args: &[String]) -> Result<Exit> {
-    let (mut server, mut cwd, mut sh_line) = (None, None, None);
-    let (opts, argv) = parse_dial_args(args, true, |a, args, i| {
-        match a {
-            "-C" | "--cwd" => cwd = Some(take_opt(args, i, a)?),
-            "--sh" => sh_line = Some(take_opt(args, i, a)?),
-            _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
-            _ => return Err(KohError::usage(format!("unexpected exec argument {a:?}"))),
-        }
-        Ok(())
-    })?;
+    let (mut cwd, mut sh_line) = (None, None);
+    let flags: &mut [(&[&str], _)] = &mut [(&["-C", "--cwd"], &mut cwd), (&["--sh"], &mut sh_line)];
+    let (server, opts, argv) = dial(args, "exec ", true, flags)?;
     let server =
         server.ok_or_else(|| KohError::usage("usage: koh exec SERVER [-C DIR] -- PROG ARG..."))?;
     let argv = match sh_line {
@@ -231,17 +200,12 @@ async fn cmd_exec(args: &[String]) -> Result<Exit> {
 
 /// `koh connect`.
 async fn cmd_connect(args: &[String]) -> Result<Exit> {
-    let mut server = None;
     let mut asks = ConnectOptions::default();
-    let (opts, argv) = parse_dial_args(args, true, |a, args, i| {
-        match a {
-            "-C" | "--cwd" => asks.cwd = Some(take_opt(args, i, a)?),
-            "--session" => asks.session = Some(take_opt(args, i, a)?),
-            _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
-            _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
-        }
-        Ok(())
-    })?;
+    let flags: &mut [(&[&str], _)] = &mut [
+        (&["-C", "--cwd"], &mut asks.cwd),
+        (&["--session"], &mut asks.session),
+    ];
+    let (server, opts, argv) = dial(args, "", true, flags)?;
     asks.argv = argv;
     let usage = "usage: koh connect SERVER [--session NAME] [-C DIR] [-- PROG...]";
     let server = server.ok_or_else(|| KohError::usage(usage))?;
@@ -252,15 +216,10 @@ async fn cmd_connect(args: &[String]) -> Result<Exit> {
 
 /// `koh sessions SERVER`, and `koh output SERVER --session NAME` (`output`).
 async fn cmd_session(args: &[String], output: bool) -> Result<Exit> {
-    let (mut server, mut session) = (None, None);
-    let (opts, _) = parse_dial_args(args, false, |a, args, i| {
-        match a {
-            "--session" if output => session = Some(take_opt(args, i, a)?),
-            _ if server.is_none() && !a.starts_with('-') => server = Some(a.to_string()),
-            _ => return Err(KohError::usage(format!("unexpected argument {a:?}"))),
-        }
-        Ok(())
-    })?;
+    let mut session = None;
+    let flags: &mut [(&[&str], _)] = &mut [(&["--session"], &mut session)];
+    let flags = if output { flags } else { &mut [] };
+    let (server, opts, _) = dial(args, "", false, flags)?;
     let (server, req) = match (server, session) {
         (Some(server), None) if !output => (server, Request::Sessions),
         (Some(server), Some(session)) => (server, Request::Output { session }),

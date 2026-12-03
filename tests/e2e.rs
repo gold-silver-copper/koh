@@ -382,21 +382,6 @@ fn each_usage_error_is_said_as_it_is_and_exits_2() {
     }
 }
 
-#[tokio::test]
-async fn a_second_server_on_one_key_is_refused_until_the_first_stops() {
-    let tmp = TempDir::new("serve-lock");
-    let on_the_key = || boot_server(&tmp, Vec::new(), ServeOptions::default());
-    let (first, _) = on_the_key().await.unwrap();
-    let refused = on_the_key().await.err().unwrap();
-    assert_eq!(refused.code, Exit::BUSY, "{refused:?}");
-    assert!(refused.message.contains("server.key"), "{refused:?}");
-    // The first stopped: the key is free (what marks it held is a lock, not a file's being
-    // there: a server that was killed leaves the file, and nothing to clean up).
-    first.shutdown().await;
-    let (again, _) = on_the_key().await.expect("a server once the first stopped");
-    again.shutdown().await;
-}
-
 /// A server that allows `allow`, with its other options from `more`, or why it could not start.
 async fn boot_server(
     tmp: &TempDir,

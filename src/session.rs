@@ -345,7 +345,7 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
         let shared = shared.clone();
         async move {
             let mut clients = JoinSet::new();
-            clients.spawn(attached(first, start.size, shared.clone()));
+            clients.spawn(attached(first.into_split(), start.size, shared.clone()));
             loop {
                 let accepted = tokio::select! {
                     biased;
@@ -563,7 +563,7 @@ async fn client(mut sock: UnixStream, shared: Arc<Shared>) {
     match hello {
         // (A session is started once, by the connection it begins with.)
         Hello::Start(_) | Hello::Bytes(_) => {}
-        Hello::Frames(size) => attached(sock, size, shared).await,
+        Hello::Frames(size) => attached(sock.into_split(), size, shared).await,
         Hello::Screen => {
             let screen = {
                 let state = shared.lock();
@@ -592,8 +592,11 @@ async fn client(mut sock: UnixStream, shared: Arc<Shared>) {
 
 /// A client attached, its terminal that `size`: sent what the screen is, and then what differs
 /// as it takes it, and the program's code at its end; what it types is the program's.
-async fn attached(sock: impl AsyncRead + AsyncWrite, size: ViewSize, shared: Arc<Shared>) {
-    let (mut from, mut to) = tokio::io::split(sock);
+async fn attached(
+    (mut from, mut to): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    size: ViewSize,
+    shared: Arc<Shared>,
+) {
     if send_msg(&mut to, &Reply::Ok, MAX_CTRL).await.is_err() {
         return;
     }
@@ -1028,7 +1031,7 @@ mod tests {
     /// (its connection holds 16 bytes, and that frame is more) while `meanwhile` is done.
     async fn after_a_held_frame(shared: Arc<Shared>, meanwhile: impl FnOnce()) -> ViewOutput {
         let (sock, mut peer) = tokio::io::duplex(16);
-        tokio::spawn(attached(sock, size(80, 24), shared));
+        tokio::spawn(attached(tokio::io::split(sock), size(80, 24), shared));
         recv_msg::<Reply>(&mut peer, MAX_CTRL).await.unwrap();
         // (Its length being sent, the frame was taken.)
         let mut length = [0; 4];

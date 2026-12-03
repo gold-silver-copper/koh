@@ -23,7 +23,7 @@ use std::time::Duration;
 use fux_vt::{Frame, Term};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
@@ -581,24 +581,27 @@ async fn client(mut sock: UnixStream, shared: Arc<Shared>) {
 
 /// A client attached, its terminal that `size`: sent what the screen is, and then what differs
 /// as it takes it, and the program's code at its end; what it types is the program's.
-async fn attached(sock: UnixStream, size: ViewSize, shared: Arc<Shared>) {
-    let (mut from, mut to) = sock.into_split();
+async fn attached(sock: impl AsyncRead + AsyncWrite, size: ViewSize, shared: Arc<Shared>) {
+    let (mut from, mut to) = tokio::io::split(sock);
     if send_msg(&mut to, &Reply::Ok, MAX_CTRL).await.is_err() {
         return;
     }
     let (id, wake) = shared.attach(size);
     let drawn = async {
-        // (What changes once it was taken wakes this, its wake kept until then: what differs is
-        // taken once it is sent, never an unchanged screen.)
+        // (What changes once it was taken wakes this, its wake kept until then: sending a frame
+        // is no cause to take another. Once the program has ended, frames are taken until one is
+        // empty, a resize that came while one was sent drawn too, and then the code is sent.)
         while let Some((bytes, ended)) = shared.take(id) {
             for piece in bytes.chunks(VIEW_CHUNK) {
                 send_msg(&mut to, &ViewOutput::Bytes(piece), VIEW_FRAME).await?;
             }
-            if let Some(code) = ended {
-                let exit: ViewOutput = ViewOutput::Exit(code);
-                return send_msg(&mut to, &exit, VIEW_FRAME).await;
+            match ended {
+                Some(code) if bytes.is_empty() => {
+                    return send_msg(&mut to, &ViewOutput::<&[u8]>::Exit(code), VIEW_FRAME).await;
+                }
+                Some(_) => {}
+                None => wake.notified().await,
             }
-            wake.notified().await;
         }
         Ok(())
     };
@@ -627,6 +630,7 @@ mod tests {
     use crate::proto::{decode, encode};
     use crate::pty::TAIL;
     use std::io::{Read as _, Write as _};
+    use tokio::io::AsyncReadExt as _;
 
     /// A new folder of the temporary folder's, short enough for sockets; gone when dropped.
     struct Scratch(PathBuf);
@@ -984,33 +988,46 @@ mod tests {
     /// How many times a program that ends at once is run in a session.
     const RUNS: usize = 200;
 
-    #[tokio::test]
-    async fn what_changes_while_a_client_is_sent_a_screen_is_sent_it_next() {
-        // A screen more than its socket holds, which the client does not read for now; and,
-        // while that is sent, a mark on it, and then no change: the mark comes all the same.
-        let shared = shared();
-        let (sock, mut peer) = UnixStream::pair().unwrap();
-        tokio::spawn(attached(sock, size(500, 500), shared.clone()));
+    /// What a client attached to `shared` is sent after the frame it is sent first, which is held
+    /// (its connection holds 16 bytes, and that frame is more) while `meanwhile` is done.
+    async fn after_a_held_frame(shared: Arc<Shared>, meanwhile: impl FnOnce()) -> ViewOutput {
+        let (sock, mut peer) = tokio::io::duplex(16);
+        tokio::spawn(attached(sock, size(80, 24), shared));
         recv_msg::<Reply>(&mut peer, MAX_CTRL).await.unwrap();
-        let screen: Vec<u8> = (0..500 * 500).map(|n| b'a' + (n % 26) as u8).collect();
-        let _ = shared.drawn(&screen);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let _ = shared.drawn(b"\x1b[HMARK");
-        let mut term = Term::new(500, 500);
-        let marked = async {
-            while !fux_vt::files::render(&term, false)
-                .unwrap()
-                .screen
-                .starts_with("MARK")
-            {
-                match recv_msg::<ViewOutput>(&mut peer, VIEW_FRAME).await.unwrap() {
-                    ViewOutput::Bytes(bytes) => term.feed(&bytes),
-                    ViewOutput::Exit(_) => break,
-                }
-            }
+        // (Its length being sent, the frame was taken.)
+        let mut length = [0; 4];
+        peer.read_exact(&mut length).await.unwrap();
+        let length = u32::from_be_bytes(length) as usize;
+        assert!(length > 16, "a frame of {length} bytes is not held");
+        meanwhile();
+        peer.read_exact(&mut vec![0; length]).await.unwrap();
+        let next = recv_msg::<ViewOutput>(&mut peer, VIEW_FRAME);
+        let next = tokio::time::timeout(Duration::from_secs(10), next).await;
+        next.expect("nothing was sent after it").unwrap()
+    }
+
+    #[tokio::test]
+    async fn what_changes_while_a_client_is_sent_a_frame_is_sent_it_next() {
+        let shared = shared();
+        let marked = || drop(shared.drawn(b"MARK"));
+        let next = after_a_held_frame(shared.clone(), marked).await;
+        let marked = matches!(&next, ViewOutput::Bytes(b) if b.windows(4).any(|b| b == b"MARK"));
+        assert!(marked, "the mark was not sent");
+    }
+
+    #[tokio::test]
+    async fn a_resize_while_the_last_frame_is_sent_is_drawn_before_the_code() {
+        let shared = shared();
+        shared.end(3);
+        let resized = || {
+            shared.resize(0, size(100, 30));
+            shared.resized();
         };
-        let marked = tokio::time::timeout(Duration::from_secs(10), marked).await;
-        assert!(marked.is_ok(), "the mark was not sent");
+        let next = after_a_held_frame(shared.clone(), resized).await;
+        assert!(
+            matches!(next, ViewOutput::Bytes(b) if !b.is_empty()),
+            "no resized frame"
+        );
     }
 
     #[tokio::test(start_paused = true)]

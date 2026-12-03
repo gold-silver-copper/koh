@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,8 +17,8 @@ use koh::Exit;
 use koh::client::Client;
 use koh::keys::{Role, Route, load_or_create_key};
 use koh::proto::{
-    Connect, MAX_CHUNK, MAX_CTRL, Request, VIEW_FRAME, ViewInput, ViewOutput, ViewSize, recv_msg,
-    send_msg,
+    Connect, MAX_CHUNK, MAX_CTRL, Reply, Request, VIEW_FRAME, ViewInput, ViewOutput, ViewSize,
+    encode, recv_msg, send_msg,
 };
 use koh::server::{RunningServer, ServeOptions, start_server};
 
@@ -1620,6 +1621,78 @@ async fn koh_connect_lets_its_terminal_go_when_it_returns() {
         "{read:?}"
     );
     door.shut().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_too_long_to_send_is_refused_here_and_not_tried_again() {
+    let door = Door::open("too-long", ServeOptions::default()).await;
+    let (_tty, theirs) = InTerminal::pty();
+    let output = theirs.try_clone().unwrap();
+    let opts = koh::client::ConnectOptions {
+        argv: vec!["x".repeat(MAX_CTRL)],
+        ..Default::default()
+    };
+    let ended = door.client().await.connect_terminal(opts, theirs, output);
+    let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+    let ended = ended.expect("it was tried again").map_err(|e| e.code);
+    assert_eq!(ended, Err(Exit::USAGE));
+    door.shut().await;
+}
+
+#[test]
+fn only_a_session_that_was_there_is_said_to_have_ended_while_there_was_no_link() {
+    let mut host = Host::start("meanwhile", &[]);
+    // A program of no session whose file goes while there is no link, and a session whose
+    // program ends then: each is not found when the link is back.
+    let prog = host.tmp.0.join("prog");
+    fs::write(&prog, "#!/bin/sh\necho READY\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&prog, PermissionsExt::from_mode(0o755)).unwrap();
+    let mut plain = host.attach(&[prog.to_str().unwrap().into()]);
+    plain.until("it runs", |t| t.drew(0, b"READY"));
+    let mut named = host.session("gone");
+    let (shell, _) = shell_of(&mut named, &host.tmp.0.join("gone.pid"));
+    let drawn = [plain.drawn.len(), named.drawn.len()];
+    host.stop_by("-TERM");
+    for (t, drawn) in [&mut plain, &mut named].into_iter().zip(drawn) {
+        t.until("link down", |t| t.drew(drawn, b"no link"));
+    }
+    fs::remove_file(&prog).unwrap();
+    drop(shell);
+    let socket = host.tmp.0.join("run/koh/sessions/gone");
+    until("the session is gone", || !socket.exists());
+    host.serve();
+    for (t, drawn, said) in [(&mut plain, drawn[0], false), (&mut named, drawn[1], true)] {
+        assert_eq!(t.ends(), Some(127));
+        t.until("its error", |t| t.drew(drawn, b"koh: "));
+        assert_eq!(t.drew(drawn, b"ended meanwhile"), said);
+    }
+}
+
+#[test]
+fn a_session_that_never_answers_holds_up_no_list_of_them() {
+    let host = Host::start("silent", &[]);
+    let dir = host.tmp.0.join("run/koh/sessions");
+    let made = fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir);
+    made.unwrap();
+    // One that takes connections and never answers, listed first; and one that answers.
+    let _silent = std::os::unix::net::UnixListener::bind(dir.join("a-silent")).unwrap();
+    let live = std::os::unix::net::UnixListener::bind(dir.join("b-live")).unwrap();
+    let answers = std::thread::spawn(move || {
+        let (mut sock, _) = live.accept().unwrap();
+        let mut length = [0; 4];
+        sock.read_exact(&mut length).unwrap();
+        let mut hello = vec![0; u32::from_be_bytes(length) as usize];
+        sock.read_exact(&mut hello).unwrap();
+        sock.write_all(&encode(&Reply::Ok, MAX_CTRL).unwrap())
+            .unwrap();
+        sock.write_all(&encode(&2u32, MAX_CTRL).unwrap()).unwrap();
+    });
+    let listed = host.said("sessions", &[]);
+    assert_eq!(listed, (Some(0), "b-live\tattached\n".into()));
+    answers.join().unwrap();
 }
 
 #[test]

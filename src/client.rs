@@ -294,11 +294,13 @@ impl Client {
 
     /// One run: the request and the server's answer to it; none if the link is not there, to be
     /// tried again. What goes wrong otherwise is the last word: the server's refusal, or its
-    /// refusal of this key.
+    /// refusal of this key; or a request too long to send, which is never tried.
     async fn attach(&self, asks: &Connect) -> Result<Option<(SendStream, RecvStream)>> {
+        let request = encode(&Request::Connect(asks.clone()), MAX_CTRL);
+        let request = request.map_err(|e| KohError::usage(e.message))?;
         let asked = async {
             let (mut send, mut recv) = open_authed_stream(&self.conn, &self.secret).await?;
-            send_msg(&mut send, &Request::Connect(asks.clone()), MAX_CTRL).await?;
+            send_framed(&mut send, &request).await?;
             let reply: Reply = recv_msg(&mut recv, MAX_CTRL).await?;
             Ok::<_, KohError>((send, recv, reply))
         };
@@ -447,7 +449,7 @@ impl Client {
                 }
                 // (A session attached to before, and gone: it ended while this terminal was away,
                 // or its last screen was not taken in time, which is no different here.)
-                Err(e) if e.code == Exit::NOT_FOUND && attempt > 0 => {
+                Err(e) if e.code == Exit::NOT_FOUND && !asks.create && asks.session.is_some() => {
                     let lost = "it ended meanwhile; its last screen and code did not reach here";
                     return Err(KohError::new(e.code, format!("{}: {lost}", e.message)));
                 }

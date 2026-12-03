@@ -32,7 +32,7 @@ use tokio::time::Instant;
 
 use crate::proto::{
     Connect, LAST_SCREEN, MAX_CTRL, Reply, SessionInfo, VIEW_CHUNK, VIEW_FRAME, ViewInput,
-    ViewOutput, ViewSize, recv_msg, send_msg,
+    ViewOutput, ViewSize, encode, recv_msg, send_framed, send_msg,
 };
 use crate::pty::{Pty, Start, code_of, spawn_pty};
 use crate::{Exit, KohError, Result, is_safe_name};
@@ -263,10 +263,10 @@ pub(crate) async fn list() -> Result<Vec<SessionInfo>> {
         .collect();
     names.sort();
     let mut list = Vec::new();
+    // (One that does not answer in a second, as one that is not there, is not listed.)
     for name in names {
-        if let Ok(mut sock) = open(&name, Hello::Info, None).await
-            && let Ok(attached) = recv_msg(&mut sock, MAX_CTRL).await
-        {
+        let info = async { recv_msg(&mut open(&name, Hello::Info, None).await?, MAX_CTRL).await };
+        if let Ok(Ok(attached)) = tokio::time::timeout(Duration::from_secs(1), info).await {
             list.push(SessionInfo { name, attached });
         }
     }
@@ -568,8 +568,16 @@ async fn client(mut sock: UnixStream, shared: Arc<Shared>) {
                 let files = fux_vt::files::render(&state.term, alt);
                 files.map(|files| files.screen).unwrap_or_default()
             };
-            let _ = send_msg(&mut sock, &Reply::Ok, MAX_CTRL).await;
-            let _ = send_msg(&mut sock, &screen, MAX_CTRL).await;
+            // (A screen too long to send is refused: it is not said yes to and then not sent.)
+            let screen = encode(&screen, MAX_CTRL).map_err(|e| {
+                KohError::failed(format!("the screen's text is too long: {}", e.message))
+            });
+            let reply = screen.as_ref().map_or_else(Reply::from_err, |_| Reply::Ok);
+            if send_msg(&mut sock, &reply, MAX_CTRL).await.is_ok()
+                && let Ok(screen) = screen
+            {
+                let _ = send_framed(&mut sock, &screen).await;
+            }
         }
         Hello::Info => {
             let attached = u32::try_from(shared.lock().outs.len()).unwrap_or(u32::MAX);
@@ -1027,6 +1035,22 @@ mod tests {
             matches!(next, ViewOutput::Bytes(b) if !b.is_empty()),
             "no resized frame"
         );
+    }
+
+    #[tokio::test]
+    async fn a_screen_too_long_to_send_is_refused_and_not_said_yes_to() {
+        // A cluster of three that is five bytes, in each cell of the largest screen: its text is
+        // more than a message holds.
+        let (writes, _) = pipe::pipe().unwrap();
+        let master = fs::File::from(OwnedFd::from(std::io::pipe().unwrap().1));
+        let shared = Shared::new(Term::new(500, 500), master, writes);
+        let _ = shared.drawn("a\u{301}\u{302}".repeat(500 * 500).as_bytes());
+        let (sock, mut peer) = UnixStream::pair().unwrap();
+        let served = tokio::spawn(client(sock, shared));
+        send_msg(&mut peer, &Hello::Screen, MAX_CTRL).await.unwrap();
+        let reply = recv_msg::<Reply>(&mut peer, MAX_CTRL).await.unwrap();
+        assert!(matches!(reply, Reply::Err { .. }), "{reply:?}");
+        served.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

@@ -332,6 +332,56 @@ fn cli_keys_and_usage_errors() {
     assert_eq!(not_utf8.unwrap().status.code(), Some(2));
 }
 
+#[test]
+fn each_usage_error_is_said_as_it_is_and_exits_2() {
+    // (The first wrong word is told; after `--` none is koh's.)
+    let usage = r#"id --key-file => --key-file requires a value
+        id bogus => unexpected argument "bogus"
+        key => usage: koh key reset [client|server] --yes
+        key reset => refusing to delete key without --yes
+        key reset bogus --yes => unexpected argument "bogus"
+        serve --bogus => unexpected serve flag "--bogus"
+        serve --direct nope => bad --direct: invalid socket address syntax
+        serve --allow => --allow requires a value
+        serve --direct => --direct requires a value
+        exec => usage: koh exec SERVER [-C DIR] -- PROG ARG...
+        exec srv => missing command (use `-- PROG ...` or `--sh 'LINE'`)
+        exec srv extra => unexpected exec argument "extra"
+        exec srv --direct nope => bad --direct: invalid socket address syntax
+        exec srv --relay-url => --relay-url requires a value
+        exec srv -C => -C requires a value
+        exec srv --sh => --sh requires a value
+        exec -- srv => usage: koh exec SERVER [-C DIR] -- PROG ARG...
+        exec -- -C => usage: koh exec SERVER [-C DIR] -- PROG ARG...
+        exec --bogus srv => unexpected exec argument "--bogus"
+        exec srv --bogus --direct x => unexpected exec argument "--bogus"
+        connect => usage: koh connect SERVER [--session NAME] [-C DIR] [-- PROG...]
+        connect -- srv => usage: koh connect SERVER [--session NAME] [-C DIR] [-- PROG...]
+        connect -- --session => usage: koh connect SERVER [--session NAME] [-C DIR] [-- PROG...]
+        connect a b => unexpected argument "b"
+        connect srv --session => --session requires a value
+        connect --direct nope srv => bad --direct: invalid socket address syntax
+        connect srv --bogus -- x => unexpected argument "--bogus"
+        sessions => usage: koh sessions SERVER
+        sessions srv --session x => unexpected argument "--session"
+        sessions srv -- x => unexpected argument "--"
+        sessions --direct nope => bad --direct: invalid socket address syntax
+        output srv => usage: koh output SERVER --session NAME
+        output --session n => usage: koh output SERVER --session NAME
+        output a b --session n => unexpected argument "b"
+        output srv --session => --session requires a value
+        hold a b => unknown command "hold" (try `koh --help`)"#;
+    let tmp = TempDir::new("usage");
+    for case in usage.lines() {
+        let (args, said) = case.trim().split_once(" => ").unwrap();
+        let args: Vec<_> = args.split(' ').collect();
+        assert_eq!(
+            koh(&tmp.0, &args),
+            (Some(2), String::new(), format!("koh: {said}"))
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_second_server_on_one_key_is_refused_until_the_first_stops() {
     let tmp = TempDir::new("serve-lock");

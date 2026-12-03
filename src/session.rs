@@ -587,16 +587,17 @@ async fn attached(sock: UnixStream, size: ViewSize, shared: Arc<Shared>) {
     }
     let (id, wake) = shared.attach(size);
     let drawn = async {
+        // (What changes once it was taken wakes this, its wake kept until then: what differs is
+        // taken once it is sent, never an unchanged screen.)
         while let Some((bytes, ended)) = shared.take(id) {
-            if !bytes.is_empty() {
-                for piece in bytes.chunks(VIEW_CHUNK) {
-                    send_msg(&mut to, &ViewOutput::Bytes(piece.to_vec()), VIEW_FRAME).await?;
-                }
-            } else if let Some(code) = ended {
-                return send_msg(&mut to, &ViewOutput::Exit(code), VIEW_FRAME).await;
-            } else {
-                wake.notified().await;
+            for piece in bytes.chunks(VIEW_CHUNK) {
+                send_msg(&mut to, &ViewOutput::Bytes(piece), VIEW_FRAME).await?;
             }
+            if let Some(code) = ended {
+                let exit: ViewOutput = ViewOutput::Exit(code);
+                return send_msg(&mut to, &exit, VIEW_FRAME).await;
+            }
+            wake.notified().await;
         }
         Ok(())
     };
@@ -853,7 +854,7 @@ mod tests {
         begun();
         let mut term = Term::new(80, 24);
         let code = loop {
-            match recv_msg(&mut sock, VIEW_FRAME).await.unwrap() {
+            match recv_msg::<ViewOutput>(&mut sock, VIEW_FRAME).await.unwrap() {
                 ViewOutput::Bytes(bytes) => term.feed(&bytes),
                 ViewOutput::Exit(code) => break code,
             }
@@ -981,6 +982,35 @@ mod tests {
 
     /// How many times a program that ends at once is run in a session.
     const RUNS: usize = 200;
+
+    #[tokio::test]
+    async fn what_changes_while_a_client_is_sent_a_screen_is_sent_it_next() {
+        // A screen more than its socket holds, which the client does not read for now; and,
+        // while that is sent, a mark on it, and then no change: the mark comes all the same.
+        let shared = shared();
+        let (sock, mut peer) = UnixStream::pair().unwrap();
+        tokio::spawn(attached(sock, size(500, 500), shared.clone()));
+        recv_msg::<Reply>(&mut peer, MAX_CTRL).await.unwrap();
+        let screen: Vec<u8> = (0..500 * 500).map(|n| b'a' + (n % 26) as u8).collect();
+        let _ = shared.drawn(&screen);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = shared.drawn(b"\x1b[HMARK");
+        let mut term = Term::new(500, 500);
+        let marked = async {
+            while !fux_vt::files::render(&term, false)
+                .unwrap()
+                .screen
+                .starts_with("MARK")
+            {
+                match recv_msg::<ViewOutput>(&mut peer, VIEW_FRAME).await.unwrap() {
+                    ViewOutput::Bytes(bytes) => term.feed(&bytes),
+                    ViewOutput::Exit(_) => break,
+                }
+            }
+        };
+        let marked = tokio::time::timeout(Duration::from_secs(10), marked).await;
+        assert!(marked.is_ok(), "the mark was not sent");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_connection_that_says_nothing_is_let_go() {

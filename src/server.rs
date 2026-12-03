@@ -453,7 +453,7 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
             let next = output.next(child.wait(), &mut piece).await;
             until = until.or(output.ended().map(|at| at + LAST_SCREEN));
             let Some(read) = next else { break };
-            let bytes = ViewOutput::Bytes(read.to_vec());
+            let bytes = ViewOutput::Bytes(read);
             let sent = send_msg(send, &bytes, VIEW_FRAME);
             if !sent_by(sent, &mut child, &mut until).await {
                 return None;
@@ -510,7 +510,7 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
         return Ok(());
     };
     let until = until.unwrap_or_else(|| Instant::now() + LAST_SCREEN);
-    let exit = ViewOutput::Exit(code_of(status));
+    let exit: ViewOutput = ViewOutput::Exit(code_of(status));
     let _ = timeout_at(until, send_msg(send, &exit, VIEW_FRAME)).await;
     Ok(())
 }

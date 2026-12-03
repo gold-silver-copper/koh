@@ -718,8 +718,14 @@ struct Pushed {
 
 impl Pushed {
     fn saw(&mut self, piece: &[u8]) {
-        let drawn = [std::mem::take(&mut self.cut).as_slice(), piece].concat();
-        let mut rest = drawn.as_slice();
+        let joined;
+        let mut rest = match self.cut.is_empty() {
+            true => piece,
+            false => {
+                joined = [std::mem::take(&mut self.cut).as_slice(), piece].concat();
+                joined.as_slice()
+            }
+        };
         while let Some(at) = rest.iter().position(|&b| b == 0x1b) {
             let sequence = rest.get(at..).unwrap_or_default();
             rest = sequence.get(1..).unwrap_or_default();
@@ -746,24 +752,22 @@ impl Pushed {
     }
 
     fn control(&mut self, params: &[u8], last: u8) {
-        let numbers = |text: &[u8]| {
-            let text = String::from_utf8_lossy(text).into_owned();
-            let numbers = text.split(';').map(|n| n.parse::<usize>().ok());
-            numbers.collect::<Vec<_>>()
-        };
+        fn numbers(text: &[u8]) -> impl Iterator<Item = Option<usize>> {
+            text.split(|&b| b == b';')
+                .map(|n| std::str::from_utf8(n).ok()?.parse().ok())
+        }
         let [main, alt] = &mut self.on;
         let on = if self.alt { alt } else { main };
         match (params.split_first(), last) {
             (Some((b'>', _)), b'u') => *on = on.saturating_add(1),
             (Some((b'<', n)), b'u') => {
-                let n = numbers(n).first().copied().flatten().unwrap_or(1);
+                let n = numbers(n).next().flatten().unwrap_or(1);
                 *on = on.saturating_sub(n.max(1));
             }
-            (Some((b'?', modes)), b'h' | b'l') => {
-                let alt = |n: &Option<usize>| matches!(n, Some(47 | 1047 | 1049));
-                if numbers(modes).iter().any(alt) {
-                    self.alt = last == b'h';
-                }
+            (Some((b'?', modes)), b'h' | b'l')
+                if numbers(modes).any(|n| matches!(n, Some(47 | 1047 | 1049))) =>
+            {
+                self.alt = last == b'h';
             }
             _ => {}
         }

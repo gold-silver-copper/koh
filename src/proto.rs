@@ -170,10 +170,11 @@ pub enum ViewInput {
 /// What a server sends on a terminal's stream: what the program wrote to its pty, as it wrote
 /// it (a session's: koh's drawing of its screen, `fux_vt::Term::frame`); and at the end the
 /// program's exit code. A stream that ends without `Exit` was cut: the
-/// client comes again, and runs the program anew.
+/// client comes again, and runs the program anew. (Sent, its bytes are borrowed: `&[u8]` is sent
+/// as `Vec<u8>` is.)
 #[derive(Debug, Serialize, Deserialize)]
-pub enum ViewOutput {
-    Bytes(Vec<u8>),
+pub enum ViewOutput<B = Vec<u8>> {
+    Bytes(B),
     Exit(i32),
 }
 
@@ -279,5 +280,12 @@ mod tests {
             };
             assert_eq!(answer.into_result().unwrap_err().code, Exit(code), "{said}");
         }
+    }
+
+    #[test]
+    fn what_is_drawn_is_read_as_it_was_sent_borrowed() {
+        let sent = encode(&ViewOutput::Bytes(&b"drawn"[..]), VIEW_FRAME).unwrap();
+        let read = decode::<ViewOutput>(&sent[4..], VIEW_FRAME).unwrap();
+        assert!(matches!(read, ViewOutput::Bytes(bytes) if bytes == b"drawn"));
     }
 }

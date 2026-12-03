@@ -1284,6 +1284,27 @@ mod tests {
         }
     }
 
+    /// A terminal that says so as it is first written.
+    struct Tells(File, Option<std::sync::mpsc::Sender<()>>);
+
+    impl Write for Tells {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(told) = self.1.take() {
+                let _ = told.send(());
+            }
+            self.0.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::os::fd::AsFd for Tells {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_last_screen_the_terminal_could_not_be_written_is_not_said_to_be_shown() {
         // The terminal takes the session's screen being entered, and then fails as the last
@@ -1313,10 +1334,12 @@ mod tests {
         while let Ok(n @ 1..) = fill.write(&[b'f'; 4096]) {
             filled += n;
         }
-        let (puts, leaving, writer) = writer(write, true);
+        let (told, writing) = std::sync::mpsc::channel();
+        let (puts, leaving, writer) = writer(Tells(write, Some(told)), true);
         puts.blocking_send(Put::NoLink(80)).unwrap();
         // (One waits behind it: handed once the writer has taken what is said of no link.)
         puts.blocking_send(Put::Reset).unwrap();
+        writing.recv().unwrap();
         leaving.store(true, Ordering::Relaxed);
         drop((puts, fill));
         let all = String::from_utf8(all(read, writer).split_off(filled)).unwrap();
@@ -1352,11 +1375,18 @@ mod tests {
         std::thread::spawn(move || {
             std::thread::sleep(after);
             let (mut all, mut piece) = (Vec::new(), [0; 4096]);
+            // (Once stopped, until the screen was left or a second has passed: a pty hands on what
+            // was written to it late.)
+            let mut late = 100;
             loop {
+                let stopped = stop.load(Ordering::Relaxed);
                 match master.read(&mut piece) {
                     Ok(n @ 1..) => all.extend_from_slice(&piece[..n]),
-                    _ if stop.load(Ordering::Relaxed) => break,
-                    _ => std::thread::sleep(Duration::from_millis(10)),
+                    _ if stopped && (all.ends_with(b"\x1b[?1049l") || late == 0) => break,
+                    _ => {
+                        late -= usize::from(stopped);
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
             }
             String::from_utf8_lossy(&all).into_owned()

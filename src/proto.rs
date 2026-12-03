@@ -151,6 +151,12 @@ impl ViewSize {
             ypixel: self.ypixel,
         }
     }
+
+    /// Its columns and rows as a pty takes them (`tty`), which a screen is made.
+    pub fn cells(self) -> (usize, usize) {
+        let tty = self.tty();
+        (tty.cols.into(), tty.rows.into())
+    }
 }
 
 /// What a client sends on a terminal's stream: what was typed at its terminal, as it was typed;

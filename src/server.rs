@@ -452,8 +452,8 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
         loop {
             let next = output.next(child.wait(), &mut piece).await;
             until = until.or(output.ended().map(|at| at + LAST_SCREEN));
-            let Some(n) = next else { break };
-            let bytes = ViewOutput::Bytes(piece.get(..n).unwrap_or_default().to_vec());
+            let Some(read) = next else { break };
+            let bytes = ViewOutput::Bytes(read.to_vec());
             let sent = send_msg(send, &bytes, VIEW_FRAME);
             if !sent_by(sent, &mut child, &mut until).await {
                 return None;

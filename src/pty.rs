@@ -1,6 +1,7 @@
 //! Programs on a pty of the server's: checked (`Start`), started (`spawn_pty`), and what they
 //! write read (`Output`), for `koh connect` with no session and for a session alike.
 
+use std::fs::File;
 use std::io::Read as _;
 use std::os::fd::AsFd as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
@@ -76,8 +77,8 @@ impl Start {
 /// A program running on a pty: its end of the pty, read (`output`) and written as it is ready.
 pub(crate) struct Pty {
     pub(crate) child: tokio::process::Child,
-    pub(crate) master: std::fs::File,
-    pub(crate) output: Output<pipe::Receiver>,
+    pub(crate) master: File,
+    pub(crate) output: Output<Master>,
     pub(crate) writes: pipe::Sender,
 }
 
@@ -100,91 +101,127 @@ const TAIL_BYTES: usize = 1 << 20;
 /// late look the same.
 pub(crate) struct Output<R> {
     reads: R,
-    /// The program's end of the pty, kept while it lives: a program that closes its own does
-    /// not close the pty, and what it has not read of it can be seen.
-    slave: Option<std::fs::File>,
-    /// When the program's end was seen here, once it was.
-    ended: Option<Instant>,
-    /// Once the program has ended: how much more is read at most, and until when reads are
-    /// waited for (`None` once it has passed).
-    last: Option<(usize, Option<Pin<Box<Sleep>>>)>,
+    phase: Phase,
+}
+
+/// Where the reading of a pty is.
+enum Phase {
+    /// Its program lives. The program's end of the pty is kept meanwhile: a program that closes
+    /// its own does not close the pty, and what it has not read of it can be seen.
+    Running { slave: File },
+    /// Its program's end was seen `at`: `left` more bytes are read at most, as `wait` says.
+    Draining {
+        at: Instant,
+        left: usize,
+        wait: Wait,
+    },
+}
+
+/// How a pty is read once its program has ended: as it is ready until then, then as it is now.
+enum Wait {
+    Until(Pin<Box<Sleep>>),
+    ReadNow,
 }
 
 /// A pty's end that is read here: as tokio has it ready, and as the kernel has it now.
-pub(crate) trait Reads: AsyncRead + Unpin {
+pub(crate) trait Reads {
+    /// What reads it as tokio has it ready.
+    fn ready(&mut self) -> &mut (impl AsyncRead + Unpin);
     /// A read that does not wait, of what the kernel holds now, whatever tokio last saw.
     fn read_now(&mut self, piece: &mut [u8]) -> std::io::Result<usize>;
 }
 
-impl Reads for pipe::Receiver {
+/// The pty's end here, as tokio reads it; and, once it is read as the kernel has it, the same
+/// open pty as a `File` (which does not wait: see `spawn_pty`), made once.
+pub(crate) struct Master(pipe::Receiver, Option<File>);
+
+impl Reads for Master {
+    fn ready(&mut self) -> &mut (impl AsyncRead + Unpin) {
+        &mut self.0
+    }
+
     fn read_now(&mut self, piece: &mut [u8]) -> std::io::Result<usize> {
-        // (The same open pty, which does not wait: see `spawn_pty`.)
-        std::fs::File::from(self.as_fd().try_clone_to_owned()?).read(piece)
+        let now = match self.1.take() {
+            Some(now) => now,
+            None => File::from(self.0.as_fd().try_clone_to_owned()?),
+        };
+        let now = self.1.insert(now);
+        loop {
+            match now.read(piece) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                read => return read,
+            }
+        }
     }
 }
 
 impl<R: Reads> Output<R> {
-    pub(crate) fn new(reads: R, slave: std::fs::File) -> Self {
-        let (slave, ended, last) = (Some(slave), None, None);
-        Self {
-            reads,
-            slave,
-            ended,
-            last,
-        }
+    pub(crate) fn new(reads: R, slave: File) -> Self {
+        let phase = Phase::Running { slave };
+        Self { reads, phase }
     }
 
     /// When the program's end was seen here, once it was.
     pub(crate) fn ended(&self) -> Option<Instant> {
-        self.ended
+        match self.phase {
+            Phase::Running { .. } => None,
+            Phase::Draining { at, .. } => Some(at),
+        }
     }
 
     /// The program's end of the pty, while the program lives.
-    pub(crate) fn slave(&self) -> Option<&std::fs::File> {
-        self.slave.as_ref()
+    pub(crate) fn slave(&self) -> Option<&File> {
+        match &self.phase {
+            Phase::Running { slave } => Some(slave),
+            Phase::Draining { .. } => None,
+        }
     }
 
-    /// The next piece of what the program wrote, read into `piece` (its length), `ended` being
-    /// its end; `None` once there is no more.
-    pub(crate) async fn next<T>(
+    /// The next piece of what the program wrote, read into `piece`, `ended` being its end;
+    /// `None` once there is no more.
+    pub(crate) async fn next<'a, T>(
         &mut self,
         ended: impl Future<Output = T>,
-        piece: &mut [u8],
-    ) -> Option<usize> {
+        piece: &'a mut [u8],
+    ) -> Option<&'a [u8]> {
         let mut ended = pin!(ended);
-        loop {
-            let Some((left, until)) = &mut self.last else {
-                // (Its end first: a program whose output never stops is still seen to end.)
+        let n = loop {
+            let Phase::Draining { left, wait, .. } = &mut self.phase else {
+                // (Its end first: a program whose output never stops is still seen to end. The
+                // program's end of the pty goes as it is seen.)
                 tokio::select! {
                     biased;
                     _ = &mut ended => {}
-                    read = self.reads.read(piece) => return read.ok().filter(|&n| n > 0),
+                    read = self.reads.ready().read(piece) => break read.ok()?,
                 }
-                self.slave = None;
-                let at = *self.ended.insert(Instant::now());
-                let due = Box::pin(tokio::time::sleep_until(at + TAIL));
-                self.last = Some((TAIL_BYTES, Some(due)));
+                let at = Instant::now();
+                let wait = Wait::Until(Box::pin(tokio::time::sleep_until(at + TAIL)));
+                self.phase = Phase::Draining {
+                    at,
+                    left: TAIL_BYTES,
+                    wait,
+                };
                 continue;
             };
-            let room = (*left).min(piece.len());
-            let piece = piece.get_mut(..room).filter(|piece| !piece.is_empty())?;
-            let read = match until {
-                Some(due) => tokio::select! {
+            let room = piece.get_mut(..(*left).min(piece.len()));
+            let room = room.filter(|room| !room.is_empty())?;
+            let read = match wait {
+                Wait::Until(due) => tokio::select! {
                     biased;
-                    () = due.as_mut() => None,
-                    read = self.reads.read(piece) => Some(read),
+                    () = due.as_mut() => {
+                        *wait = Wait::ReadNow;
+                        continue;
+                    }
+                    read = self.reads.ready().read(room) => read,
                 },
                 // (Past the deadline: what the pty holds now, until a read would wait.)
-                None => Some(self.reads.read_now(piece)),
+                Wait::ReadNow => self.reads.read_now(room),
             };
-            let Some(read) = read else {
-                *until = None;
-                continue;
-            };
-            let n = read.ok().filter(|&n| n > 0)?;
+            let n = read.ok()?;
             *left = left.saturating_sub(n);
-            return Some(n);
-        }
+            break n;
+        };
+        piece.get(..n).filter(|read| !read.is_empty())
     }
 }
 
@@ -229,7 +266,7 @@ pub(crate) fn spawn_pty(start: &Start) -> Result<Pty> {
             };
             KohError::new(code, format!("spawn: {e}"))
         })?;
-    let output = Output::new(reads, slave);
+    let output = Output::new(Master(reads, None), slave);
     Ok(Pty {
         child,
         master,
@@ -266,6 +303,10 @@ mod tests {
     }
 
     impl Reads for Fake {
+        fn ready(&mut self) -> &mut (impl AsyncRead + Unpin) {
+            self
+        }
+
         fn read_now(&mut self, piece: &mut [u8]) -> std::io::Result<usize> {
             if self.flood {
                 piece.fill(b'y');
@@ -312,8 +353,7 @@ mod tests {
         let end = Instant::now();
         let mut output = output(end + TAIL, b"last", false);
         let mut piece = [0; 64];
-        assert_eq!(output.next(async {}, &mut piece).await, Some(4));
-        assert_eq!(&piece[..4], b"last");
+        assert_eq!(output.next(async {}, &mut piece).await, Some(&b"last"[..]));
         assert_eq!(output.next(async {}, &mut piece).await, None);
         assert_eq!(end.elapsed(), TAIL);
     }
@@ -326,7 +366,7 @@ mod tests {
         let mut piece = vec![0; 8 << 10];
         let mut read = 0;
         while let Some(n) = output.next(async {}, &mut piece).await {
-            read += n;
+            read += n.len();
             assert!(read <= TAIL_BYTES, "read on past the program's end");
         }
         assert_eq!(read, TAIL_BYTES);

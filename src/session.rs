@@ -320,8 +320,8 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
             return Err(e);
         }
     };
-    let tty = start.size.tty();
-    let shared = Shared::new(Term::new(tty.cols.into(), tty.rows.into()), master, writes);
+    let (cols, rows) = start.size.cells();
+    let shared = Shared::new(Term::new(cols, rows), master, writes);
     // (The emulator's answers are written apart from the reading, which a program that does not
     // read them would hold up; past 16 waiting they are dropped, as fux-vt drops past its bound.
     // So an answer may come after keys typed later than its question.)
@@ -345,11 +345,7 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
         let shared = shared.clone();
         async move {
             let mut clients = JoinSet::new();
-            clients.spawn(client(
-                first,
-                Some(Hello::Frames(start.size)),
-                shared.clone(),
-            ));
+            clients.spawn(attached(first, start.size, shared.clone()));
             loop {
                 let accepted = tokio::select! {
                     biased;
@@ -360,14 +356,14 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
                 if let Ok((sock, _)) = accepted
                     && clients.len() < CLIENTS
                 {
-                    clients.spawn(client(sock, None, shared.clone()));
+                    clients.spawn(client(sock, shared.clone()));
                 }
             }
         }
     });
     let mut piece = vec![0; 8 << 10];
-    while let Some(n) = output.next(child.wait(), &mut piece).await {
-        let answer = shared.drawn(piece.get(..n).unwrap_or_default());
+    while let Some(read) = output.next(child.wait(), &mut piece).await {
+        let answer = shared.drawn(read);
         if !answer.is_empty() {
             let _ = answers.try_send(answer);
         }
@@ -497,22 +493,21 @@ impl Shared {
     fn resized(&self) {
         let mut state = self.lock();
         state.resized = Some(Instant::now());
-        let cells = |size: ViewSize| (size.tty().cols, size.tty().rows);
         for out in state.outs.values_mut() {
             if let Some(size) = out.asked.take()
-                && cells(std::mem::replace(&mut out.size, size)) != cells(size)
+                && std::mem::replace(&mut out.size, size).cells() != size.cells()
             {
                 out.wake.notify_one();
             }
         }
-        let Some(tty) = state.asked.take().map(ViewSize::tty) else {
+        let Some(size) = state.asked.take() else {
             return;
         };
-        let (cols, rows) = (tty.cols.into(), tty.rows.into());
+        let (cols, rows) = size.cells();
         let shown = state.term.shown();
         if (shown.cols(), shown.rows()) != (cols, rows) {
             state.term.resize(cols, rows);
-            let _ = fuxix::set_winsize(&self.master, tty);
+            let _ = fuxix::set_winsize(&self.master, size.tty());
             state.outs.values().for_each(|out| out.wake.notify_one());
         }
     }
@@ -535,23 +530,19 @@ impl Shared {
         (id, wake)
     }
 
-    /// What client `id` is to be sent now, and the program's code if it has ended.
-    fn take(&self, id: u64) -> (Vec<u8>, Option<i32>) {
+    /// What client `id` is to be sent now, and the program's code if it has ended; none if it is
+    /// not attached.
+    fn take(&self, id: u64) -> Option<(Vec<u8>, Option<i32>)> {
         let mut state = self.lock();
         let State {
             term, outs, ended, ..
         } = &mut *state;
-        match outs.get_mut(&id) {
-            Some(out) => {
-                let tty = out.size.tty();
-                let mut frame = term.frame(&mut out.sent, (tty.cols.into(), tty.rows.into()));
-                if std::mem::take(&mut out.bell) {
-                    frame.push(0x07);
-                }
-                (frame, *ended)
-            }
-            None => (Vec::new(), Some(1)),
+        let out = outs.get_mut(&id)?;
+        let mut frame = term.frame(&mut out.sent, out.size.cells());
+        if std::mem::take(&mut out.bell) {
+            frame.push(0x07);
         }
+        Some((frame, *ended))
     }
 
     fn end(&self, code: i32) {
@@ -562,19 +553,13 @@ impl Shared {
 }
 
 /// A client of the session: one of `koh serve`'s connections, which says first what it wants.
-async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
-    let (mut from, mut to) = sock.into_split();
-    let hello = match hello {
-        Some(hello) => hello,
-        None => match tokio::time::timeout(HELLO_WAIT, recv_msg(&mut from, MAX_CTRL)).await {
-            Ok(Ok(hello)) => hello,
-            _ => return,
-        },
-    };
-    let size = match hello {
+async fn client(mut sock: UnixStream, shared: Arc<Shared>) {
+    let hello = tokio::time::timeout(HELLO_WAIT, recv_msg(&mut sock, MAX_CTRL)).await;
+    let Ok(Ok(hello)) = hello else { return };
+    match hello {
         // (A session is started once, by the connection it begins with.)
-        Hello::Start(_) | Hello::Bytes(_) => return,
-        Hello::Frames(size) => size,
+        Hello::Start(_) | Hello::Bytes(_) => {}
+        Hello::Frames(size) => attached(sock, size, shared).await,
         Hello::Screen => {
             let screen = {
                 let state = shared.lock();
@@ -582,24 +567,27 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
                 let files = fux_vt::files::render(&state.term, alt);
                 files.map(|files| files.screen).unwrap_or_default()
             };
-            let _ = send_msg(&mut to, &Reply::Ok, MAX_CTRL).await;
-            let _ = send_msg(&mut to, &screen, MAX_CTRL).await;
-            return;
+            let _ = send_msg(&mut sock, &Reply::Ok, MAX_CTRL).await;
+            let _ = send_msg(&mut sock, &screen, MAX_CTRL).await;
         }
         Hello::Info => {
             let attached = u32::try_from(shared.lock().outs.len()).unwrap_or(u32::MAX);
-            let _ = send_msg(&mut to, &Reply::Ok, MAX_CTRL).await;
-            let _ = send_msg(&mut to, &attached, MAX_CTRL).await;
-            return;
+            let _ = send_msg(&mut sock, &Reply::Ok, MAX_CTRL).await;
+            let _ = send_msg(&mut sock, &attached, MAX_CTRL).await;
         }
-    };
+    }
+}
+
+/// A client attached, its terminal that `size`: sent what the screen is, and then what differs
+/// as it takes it, and the program's code at its end; what it types is the program's.
+async fn attached(sock: UnixStream, size: ViewSize, shared: Arc<Shared>) {
+    let (mut from, mut to) = sock.into_split();
     if send_msg(&mut to, &Reply::Ok, MAX_CTRL).await.is_err() {
         return;
     }
     let (id, wake) = shared.attach(size);
     let drawn = async {
-        loop {
-            let (bytes, ended) = shared.take(id);
+        while let Some((bytes, ended)) = shared.take(id) {
             if !bytes.is_empty() {
                 for piece in bytes.chunks(VIEW_CHUNK) {
                     send_msg(&mut to, &ViewOutput::Bytes(piece.to_vec()), VIEW_FRAME).await?;
@@ -610,6 +598,7 @@ async fn client(sock: UnixStream, hello: Option<Hello>, shared: Arc<Shared>) {
                 wake.notified().await;
             }
         }
+        Ok(())
     };
     // (What is typed once the program has ended is dropped: this client is still to be sent the
     // last of it.)
@@ -706,7 +695,7 @@ mod tests {
         tokio::time::sleep(RESIZES * 3).await;
         assert_eq!(shown(), (100, 30));
         for id in [one, two] {
-            assert!(!shared.take(id).0.is_empty());
+            assert!(!shared.take(id).unwrap().0.is_empty());
         }
         // Each says its size a thousand times as it is: nothing is drawn anew, nothing resized.
         for _ in 0..1000 {
@@ -716,7 +705,7 @@ mod tests {
         assert_eq!(shown(), (100, 30));
         tokio::time::sleep(RESIZES * 3).await;
         for id in [one, two] {
-            assert!(shared.take(id).0.is_empty());
+            assert!(shared.take(id).unwrap().0.is_empty());
         }
         // A storm of sizes: the screen is resized at once, then once more when `RESIZES` has
         // passed, to the last.
@@ -734,7 +723,10 @@ mod tests {
         let _ = shared.drawn(b"TOP\r\n");
         let (id, _) = shared.attach(size(80, 24));
         let (two, _) = shared.attach(size(80, 24));
-        assert!(shared.take(id).0.starts_with(b"\x1b[?2026h") && shared.take(id).0.is_empty());
+        assert!(
+            shared.take(id).unwrap().0.starts_with(b"\x1b[?2026h")
+                && shared.take(id).unwrap().0.is_empty()
+        );
         // Two sizes by turns, a thousand times over three seconds, as the program draws and the
         // frames are taken: the top row, which never changes, is drawn anew no more often than
         // sizes are applied, for the one that says them and for the other.
@@ -743,7 +735,7 @@ mod tests {
             shared.resize(id, size(80 - n % 2 * 20, 24 - n % 2 * 4));
             let _ = shared.drawn(b"x");
             for (full, id) in full.iter_mut().zip([id, two]) {
-                let (frame, _) = shared.take(id);
+                let (frame, _) = shared.take(id).unwrap();
                 *full += usize::from(frame.windows(3).any(|top| top == b"TOP"));
             }
             tokio::time::sleep(Duration::from_millis(3)).await;
@@ -993,7 +985,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_connection_that_says_nothing_is_let_go() {
         let (sock, _silent) = UnixStream::pair().unwrap();
-        let served = tokio::time::timeout(HELLO_WAIT * 2, client(sock, None, shared())).await;
+        let served = tokio::time::timeout(HELLO_WAIT * 2, client(sock, shared())).await;
         assert!(served.is_ok(), "waited on a connection that says nothing");
     }
 }

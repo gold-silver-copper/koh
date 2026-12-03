@@ -24,8 +24,8 @@ use crate::proto::{
     CloseCode, ExecServerMsg, LAST_SCREEN, MAX_CHUNK, MAX_CTRL, Reply, Request, VIEW_FRAME,
     ViewInput, ViewOutput, recv_msg, send_msg,
 };
-use crate::pty::{Pty, Start, check_cmd, code_of, resolve_cwd, spawn_pty};
-use crate::{Exit, KohError, Result, after, session};
+use crate::pty::{Pty, Start, check_cmd, code_of, resolve_cwd, spawn_error, spawn_pty};
+use crate::{KohError, Result, after, session};
 
 pub struct ServeOptions {
     pub key_file: Option<PathBuf>,
@@ -307,7 +307,7 @@ async fn dispatch(
             let dir = resolve_cwd(cwd.as_deref())?;
             handle_exec(&argv, &dir, send, recv).await
         }
-        Request::Connect(asked) => match asked.session.clone() {
+        Request::Connect(mut asked) => match asked.session.take() {
             Some(name) => session::connect(&name, asked, &state.shell, send, recv).await,
             None => handle_connect(Start::of(asked, &state.shell)?, send, recv).await,
         },
@@ -341,14 +341,7 @@ async fn handle_exec(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| {
-            let code = if e.kind() == std::io::ErrorKind::NotFound {
-                Exit::NOT_FOUND
-            } else {
-                Exit::CANNOT_START
-            };
-            KohError::new(code, format!("spawn exec: {e}"))
-        })?;
+        .map_err(spawn_error("spawn exec"))?;
     let pgid = child.id();
 
     // (A stdin reset, not ended, is held open until the command is hung up: it takes no end of

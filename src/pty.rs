@@ -237,14 +237,7 @@ pub(crate) fn spawn_pty(start: &Start) -> Result<Pty> {
     let child = tokio::process::Command::from(program)
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| {
-            let code = if e.kind() == std::io::ErrorKind::NotFound {
-                Exit::NOT_FOUND
-            } else {
-                Exit::CANNOT_START
-            };
-            KohError::new(code, format!("spawn: {e}"))
-        })?;
+        .map_err(spawn_error("spawn"))?;
     let output = Output::new(Master(reads, now), slave);
     Ok(Pty {
         child,
@@ -260,6 +253,14 @@ pub(crate) fn code_of(status: std::process::ExitStatus) -> i32 {
         .code()
         .or_else(|| status.signal().map(|s| 128 + s))
         .unwrap_or(1)
+}
+
+/// A program that did not start, as `what`: not found (127), or that cannot be started (126).
+pub(crate) fn spawn_error(what: &str) -> impl FnOnce(std::io::Error) -> KohError {
+    move |e| match e.kind() {
+        std::io::ErrorKind::NotFound => KohError::new(Exit::NOT_FOUND, format!("{what}: {e}")),
+        _ => KohError::new(Exit::CANNOT_START, format!("{what}: {e}")),
+    }
 }
 
 fn pty_error(e: std::io::Error) -> KohError {

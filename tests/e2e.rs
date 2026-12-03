@@ -1632,29 +1632,54 @@ fn reads_into(out: &Path) -> Vec<String> {
         .to_vec()
 }
 
+/// A file's identity: the node it is (`dev`, `ino`) and, of a device, which (`rdev`).
+fn identity(file: &fs::File) -> (u64, u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = file.metadata().unwrap();
+    (m.dev(), m.ino(), m.rdev())
+}
+
+/// This process's descriptors of the file `its`, by what `/dev/fd/N` leads to (never opened: a
+/// reopened ptmx would be a new pty). The test first finds its own with it, so on each OS it runs
+/// on this is shown to see a terminal, before "none" is believed.
+fn holding(its: (u64, u64, u64)) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let fds = fs::read_dir("/dev/fd")
+        .unwrap()
+        .map(|fd| fd.unwrap().path())
+        .collect::<Vec<_>>();
+    // One closed since it was listed (read_dir's own, at least) is gone; any other error fails.
+    let is = |fd: &std::path::PathBuf| match fs::metadata(fd) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(9) => false,
+        m => m.map(|m| (m.dev(), m.ino(), m.rdev())).unwrap() == its,
+    };
+    fds.iter()
+        .filter(|fd| is(fd))
+        .map(|fd| fd.display().to_string())
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn koh_connect_lets_its_terminal_go_when_it_returns() {
+    use std::os::fd::AsRawFd as _;
     let door = Door::open("lets-go", ServeOptions::default()).await;
-    let (tty, theirs) = InTerminal::pty();
+    let (_tty, theirs) = InTerminal::pty();
     let output = theirs.try_clone().unwrap();
+    let its = identity(&theirs);
+    let mut known = [theirs.as_raw_fd(), output.as_raw_fd()].map(|fd| format!("/dev/fd/{fd}"));
+    known.sort_unstable();
+    let mut found = holding(its);
+    found.sort_unstable();
+    assert_eq!(found, known, "the scan finds what this test has");
     let opts = koh::client::ConnectOptions {
         argv: sh("exit 5"),
         ..Default::default()
     };
     let ended = door.client().await.connect_terminal(opts, theirs, output);
     assert_eq!(ended.await.unwrap(), 5);
-    // No thread of koh's has the terminal still: it is hung up, as a terminal nobody has is.
-    let mut drawn = [0; 4096];
-    let read = loop {
-        match (&tty).read(&mut drawn) {
-            Ok(1..) => {}
-            other => break other,
-        }
-    };
-    assert!(
-        !matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-        "{read:?}"
-    );
+    // No thread of koh's has the terminal still: no descriptor of this process is it. (Whether it
+    // is hung up says nothing: a child another test forks has it until that child execs.)
+    assert_eq!(holding(its), Vec::<String>::new());
     door.shut().await;
 }
 

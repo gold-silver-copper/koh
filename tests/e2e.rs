@@ -1391,7 +1391,7 @@ fn terminals_of_other_sizes_each_show_the_part_of_the_screen_they_have_room_for(
                 if (term.shown().cols(), term.shown().rows()) != (size.0.into(), size.1.into()) {
                     term.feed(&tty.drawn[*fed..]);
                     *fed = tty.drawn.len();
-                    term.resize(size.0.into(), size.1.into());
+                    term.resize(size.0.into(), size.1.into(), None);
                     fuxix::set_winsize(tty.tty(), winsize(size)).unwrap();
                 }
             }

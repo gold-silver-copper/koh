@@ -500,7 +500,7 @@ impl Shared {
         let shown = (state.term.shown().cols(), state.term.shown().rows());
         let screen = asked.map(ViewSize::cells).filter(|&cells| cells != shown);
         if let Some((cols, rows)) = screen {
-            state.term.resize(cols, rows);
+            state.term.resize(cols, rows, None);
         }
         if let Some(size) = asked {
             // (A pty that takes no size is one whose program has gone: nothing is to be told.)

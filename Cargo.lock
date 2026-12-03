@@ -745,7 +745,7 @@ dependencies = [
 [[package]]
 name = "fux"
 version = "0.46.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#c10bffd543fc1392cf4e3895313fa766aeb929a9"
+source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#c035ac5597716f1a2749f12a514ea8ab57fc2642"
 dependencies = [
  "fux-vt",
  "fuxix",
@@ -754,12 +754,12 @@ dependencies = [
 [[package]]
 name = "fux-vt"
 version = "0.21.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#c10bffd543fc1392cf4e3895313fa766aeb929a9"
+source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#c035ac5597716f1a2749f12a514ea8ab57fc2642"
 
 [[package]]
 name = "fuxix"
 version = "0.13.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#c10bffd543fc1392cf4e3895313fa766aeb929a9"
+source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#c035ac5597716f1a2749f12a514ea8ab57fc2642"
 
 [[package]]
 name = "generator"

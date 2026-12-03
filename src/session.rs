@@ -517,7 +517,8 @@ impl Shared {
     fn attach(self: &Arc<Self>, size: ViewSize) -> (u64, Arc<Notify>) {
         let mut state = self.lock();
         let (id, wake) = (state.next, Arc::new(Notify::new()));
-        state.next += 1;
+        // (A u64 of attaches is never all taken: wrapping is no overflow check that could panic.)
+        state.next = state.next.wrapping_add(1);
         let out = Out {
             sent: Frame::default(),
             size,

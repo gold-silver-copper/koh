@@ -493,10 +493,8 @@ impl Shared {
     fn resized(&self, state: &mut State) {
         state.resized = Some(Instant::now());
         let asked = state.asked.take();
-        let screen = asked.map(ViewSize::cells).filter(|&cells| {
-            let shown = state.term.shown();
-            (shown.cols(), shown.rows()) != cells
-        });
+        let shown = (state.term.shown().cols(), state.term.shown().rows());
+        let screen = asked.map(ViewSize::cells).filter(|&cells| cells != shown);
         if let Some(size) = asked {
             // (A pty that takes no size is one whose program has gone: nothing is to be told.)
             let _ = fuxix::set_winsize(&self.master, size.tty());

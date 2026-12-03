@@ -1170,6 +1170,12 @@ impl Drop for Unfinished {
 mod tests {
     use super::*;
 
+    /// What a session's screen is left with: the drawing cut, koh's flags popped, the modes off,
+    /// the screen left; in that order.
+    fn session_left() -> String {
+        format!("{CUT}\x1b[<1u{MODES}\x1b[?1049l")
+    }
+
     #[test]
     fn the_keyboards_flags_that_are_popped_at_the_end_are_those_still_pushed() {
         let back = |pieces: &[&[u8]]| {
@@ -1215,9 +1221,8 @@ mod tests {
             let all = String::from_utf8(all(read, writer)).unwrap();
             let xs = all.matches('x').count();
             if framed {
-                let left = Screen::Session { entered: true }.back(true);
                 assert!(
-                    all.starts_with(ENTERING) && all.ends_with(&left),
+                    all.starts_with(ENTERING) && all.ends_with(&session_left()),
                     "{framed}"
                 );
                 assert!(
@@ -1327,9 +1332,8 @@ mod tests {
         leaving.store(true, Ordering::Relaxed);
         drop((puts, fill));
         let all = String::from_utf8(all(read, writer).split_off(filled)).unwrap();
-        let left = Screen::Session { entered: true }.back(true);
         assert!(
-            all.starts_with(ENTERING) && all.ends_with(&left) && !all.contains(NO_LINK),
+            all.starts_with(ENTERING) && all.ends_with(&session_left()) && !all.contains(NO_LINK),
             "{all:?}"
         );
     }
@@ -1411,8 +1415,7 @@ mod tests {
         console.close(std::future::pending()).await;
         stop.store(true, Ordering::Relaxed);
         let all = reader.join().unwrap();
-        let left = Screen::Session { entered: true }.back(true);
-        assert!(all.ends_with(&left) && !all.contains(NO_LINK) && !all.contains('y'));
+        assert!(all.ends_with(&session_left()) && !all.contains(NO_LINK) && !all.contains('y'));
         assert!(all.matches('x').count() < 1 << 20);
     }
 

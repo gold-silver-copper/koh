@@ -55,8 +55,8 @@ fn report_err(err: &KohError) {
 }
 
 /// The value of `flag`, the next word.
-fn value(words: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<String> {
-    let value = words.next().cloned();
+fn value<'a>(words: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a str> {
+    let value = words.next().map(String::as_str);
     value.ok_or_else(|| KohError::usage(format!("{flag} requires a value")))
 }
 
@@ -136,9 +136,9 @@ async fn cmd_serve(args: &[String]) -> Result<Exit> {
     while let Some(a) = words.next() {
         match a.as_str() {
             "--key-file" => opts.key_file = Some(value(&mut words, a)?.into()),
-            "--direct" => opts.direct = Some(direct(&value(&mut words, a)?)?),
-            "--allow" => opts.allow.push(parse_endpoint_id(&value(&mut words, a)?)?),
-            "--shell" => opts.shell = Some(value(&mut words, a)?),
+            "--direct" => opts.direct = Some(direct(value(&mut words, a)?)?),
+            "--allow" => opts.allow.push(parse_endpoint_id(value(&mut words, a)?)?),
+            "--shell" => opts.shell = Some(value(&mut words, a)?.to_owned()),
             "--no-relay" => opts.disable_relay = true,
             // (A value that is no number is out of the range too, and is told the same.)
             "--max-connections" => {
@@ -168,9 +168,9 @@ fn dial(
         match (a.as_str(), flag) {
             ("--", _) if dashes => return Ok((server, opts, words.cloned().collect())),
             ("--key-file", _) => opts.key_file = Some(value(&mut words, a)?.into()),
-            ("--direct", _) => opts.direct = Some(direct(&value(&mut words, a)?)?),
-            ("--relay-url", _) => opts.relay = Some(parse_relay_url(&value(&mut words, a)?)?),
-            (_, Some((_, slot))) => **slot = Some(value(&mut words, a)?),
+            ("--direct", _) => opts.direct = Some(direct(value(&mut words, a)?)?),
+            ("--relay-url", _) => opts.relay = Some(parse_relay_url(value(&mut words, a)?)?),
+            (_, Some((_, slot))) => **slot = Some(value(&mut words, a)?.to_owned()),
             _ if server.is_none() && !a.starts_with('-') => server = Some(a.clone()),
             _ => return Err(KohError::usage(format!("unexpected {what}argument {a:?}"))),
         }

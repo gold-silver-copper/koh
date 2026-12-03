@@ -224,7 +224,7 @@ pub(crate) async fn connect(
     mut recv: RecvStream,
 ) -> Result<()> {
     let size = asked.size;
-    let sock = open(
+    let mut sock = open(
         name,
         Hello::Frames(size),
         asked.create.then_some((asked, shell)),
@@ -239,7 +239,7 @@ pub(crate) async fn connect(
         _ => e,
     })?;
     send_msg(send, &Reply::Ok, MAX_CTRL).await?;
-    let (mut from, mut to) = sock.into_split();
+    let (mut from, mut to) = sock.split();
     // (The client's end of what it typed is the session's: it ends this client there, and the
     // session then ends what it sends.)
     let typed = async {
@@ -320,8 +320,7 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
             return Err(e);
         }
     };
-    let (cols, rows) = start.size.cells();
-    let shared = Shared::new(Term::new(cols, rows), master, writes);
+    let shared = Shared::new(start.size.cells(), master, writes);
     // (The emulator's answers are written apart from the reading, which a program that does not
     // read them would hold up; past 16 waiting they are dropped, as fux-vt drops past its bound.
     // So an answer may come after keys typed later than its question.)
@@ -345,7 +344,10 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
         let shared = shared.clone();
         async move {
             let mut clients = JoinSet::new();
-            clients.spawn(attached(first.into_split(), start.size, shared.clone()));
+            clients.spawn({
+                let shared = shared.clone();
+                async move { attached(first.split(), start.size, shared).await }
+            });
             loop {
                 let accepted = tokio::select! {
                     biased;
@@ -421,7 +423,8 @@ struct Out {
 }
 
 impl Shared {
-    fn new(mut term: Term, master: fs::File, writes: pipe::Sender) -> Arc<Shared> {
+    fn new((cols, rows): (usize, usize), master: fs::File, writes: pipe::Sender) -> Arc<Shared> {
+        let mut term = Term::new(cols, rows);
         term.set_history_max(0);
         let state = State {
             term,
@@ -480,6 +483,7 @@ impl Shared {
         if wait.is_zero() {
             return self.resized(&mut state);
         }
+        drop(state);
         let shared = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
@@ -487,20 +491,20 @@ impl Shared {
         });
     }
 
-    /// The pty told the size last asked for, pixels too, and the screen made its cells if it is
-    /// not; each client drawn for the size it said last; and woken once if either changed its
-    /// cells.
+    /// The screen made the cells last asked for if it is not, and then the pty told that size,
+    /// pixels too; each client drawn for the size it said last; and woken once if either changed
+    /// its cells.
     fn resized(&self, state: &mut State) {
         state.resized = Some(Instant::now());
         let asked = state.asked.take();
         let shown = (state.term.shown().cols(), state.term.shown().rows());
         let screen = asked.map(ViewSize::cells).filter(|&cells| cells != shown);
+        if let Some((cols, rows)) = screen {
+            state.term.resize(cols, rows);
+        }
         if let Some(size) = asked {
             // (A pty that takes no size is one whose program has gone: nothing is to be told.)
             let _ = fuxix::set_winsize(&self.master, size.tty());
-        }
-        if let Some((cols, rows)) = screen {
-            state.term.resize(cols, rows);
         }
         for out in state.outs.values_mut() {
             // (Each client's size is taken, whatever the screen did.)
@@ -561,7 +565,7 @@ async fn client(mut sock: UnixStream, shared: Arc<Shared>) {
     match hello {
         // (A session is started once, by the connection it begins with.)
         Hello::Start(_) | Hello::Bytes(_) => {}
-        Hello::Frames(size) => attached(sock.into_split(), size, shared).await,
+        Hello::Frames(size) => attached(sock.split(), size, shared).await,
         Hello::Screen => {
             let screen = {
                 let state = shared.lock();
@@ -686,7 +690,7 @@ mod tests {
     fn shared() -> Arc<Shared> {
         let (writes, _) = pipe::pipe().unwrap();
         let master = fs::File::from(OwnedFd::from(std::io::pipe().unwrap().1));
-        Shared::new(Term::new(80, 24), master, writes)
+        Shared::new((80, 24), master, writes)
     }
 
     fn size(cols: u16, rows: u16) -> ViewSize {
@@ -775,10 +779,11 @@ mod tests {
         };
         let (master, slave) = fuxix::pty(a.tty()).unwrap();
         let (writes, _) = pipe::pipe().unwrap();
-        let shared = Shared::new(Term::new(80, 24), master, writes);
-        let (id, _) = shared.attach(a);
+        let shared = Shared::new((80, 24), master, writes);
+        let (id, wake) = shared.attach(a);
         assert!(!shared.take(id).unwrap().0.is_empty());
         tokio::time::sleep(RESIZES * 2).await;
+        assert_eq!(fuxix::winsize(&slave).unwrap(), a.tty());
         let b = ViewSize {
             xpixel: 1600,
             ypixel: 960,
@@ -788,6 +793,8 @@ mod tests {
         tokio::time::sleep(RESIZES * 2).await;
         assert_eq!(fuxix::winsize(&slave).unwrap(), b.tty());
         assert!(shared.take(id).unwrap().0.is_empty());
+        let woken = tokio::time::timeout(Duration::from_millis(1), wake.notified()).await;
+        assert!(woken.is_err(), "a viewer was woken for pixels alone");
     }
 
     #[test]
@@ -1073,7 +1080,7 @@ mod tests {
         // more than a message holds.
         let (writes, _) = pipe::pipe().unwrap();
         let master = fs::File::from(OwnedFd::from(std::io::pipe().unwrap().1));
-        let shared = Shared::new(Term::new(500, 500), master, writes);
+        let shared = Shared::new((500, 500), master, writes);
         let _ = shared.drawn("a\u{301}\u{302}".repeat(500 * 500).as_bytes());
         let (sock, mut peer) = UnixStream::pair().unwrap();
         let served = tokio::spawn(client(sock, shared));

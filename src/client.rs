@@ -1076,6 +1076,7 @@ impl Keys {
             self.pasting = name == "paste-start";
         }
         self.raw = raw.get(at..).unwrap_or_default().to_vec();
+        self.last = self.last.filter(|_| !self.raw.is_empty());
         None
     }
 
@@ -1124,8 +1125,7 @@ impl Keys {
                 self.held -= message.len();
                 return Ok(message);
             }
-            let due = self.last.filter(|_| !self.raw.is_empty());
-            let due = due.map(|last| last + Duration::from_millis(10));
+            let due = self.last.map(|last| last + Duration::from_millis(10));
             let ends = tokio::select! {
                 more = typed.recv() => self.take(&more.ok_or(0)?, false, false),
                 () = async { tokio::time::sleep_until(due.unwrap_or_else(Timer::now)).await }, if due.is_some() => {

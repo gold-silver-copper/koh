@@ -1651,20 +1651,38 @@ fn only_a_session_that_was_there_is_said_to_have_ended_while_there_was_no_link()
     plain.until("it runs", |t| t.drew(0, b"READY"));
     let mut named = host.session("gone");
     let (shell, _) = shell_of(&mut named, &host.tmp.0.join("gone.pid"));
-    let drawn = [plain.drawn.len(), named.drawn.len()];
+    // And a session of that program first asked for while one that never answers holds its
+    // name: its first attach loses its link, and when it is back its program is not found.
+    let dir = host.tmp.0.join("run/koh/sessions");
+    let silent = std::os::unix::net::UnixListener::bind(dir.join("first")).unwrap();
+    silent.set_nonblocking(true).unwrap();
+    let first = host.session_with("first", &["--", prog.to_str().unwrap()]);
+    let mut held = None;
+    until("its first attach is asked", || {
+        held = silent.accept().ok();
+        held.is_some()
+    });
+    let mut terms = [
+        (plain, &b"spawn: "[..], false),
+        (named, b"no session", true),
+        (first, b"spawn: ", false),
+    ];
+    let drawn = terms.each_ref().map(|(t, ..)| t.drawn.len());
     host.stop_by("-TERM");
-    for (t, drawn) in [&mut plain, &mut named].into_iter().zip(drawn) {
+    for ((t, ..), drawn) in terms.iter_mut().zip(drawn) {
         t.until("link down", |t| t.drew(drawn, b"no link"));
     }
+    let drawn = terms.each_ref().map(|(t, ..)| t.drawn.len());
     fs::remove_file(&prog).unwrap();
-    drop(shell);
-    let socket = host.tmp.0.join("run/koh/sessions/gone");
+    drop((shell, held, silent));
+    fs::remove_file(dir.join("first")).unwrap();
+    let socket = dir.join("gone");
     until("the session is gone", || !socket.exists());
     host.serve();
-    for (t, drawn, said) in [(&mut plain, drawn[0], false), (&mut named, drawn[1], true)] {
+    for ((t, error, said), drawn) in terms.iter_mut().zip(drawn) {
         assert_eq!(t.ends(), Some(127));
-        t.until("its error", |t| t.drew(drawn, b"koh: "));
-        assert_eq!(t.drew(drawn, b"ended meanwhile"), said);
+        t.until("its error", |t| t.drew(drawn, error));
+        assert_eq!(t.drew(drawn, b"ended meanwhile"), *said);
     }
 }
 
@@ -1677,22 +1695,33 @@ fn a_session_that_never_answers_holds_up_no_list_of_them() {
         .mode(0o700)
         .create(&dir);
     made.unwrap();
-    // One that takes connections and never answers, listed first; and one that answers.
-    let _silent = std::os::unix::net::UnixListener::bind(dir.join("a-silent")).unwrap();
-    let live = std::os::unix::net::UnixListener::bind(dir.join("b-live")).unwrap();
-    let answers = std::thread::spawn(move || {
-        let (mut sock, _) = live.accept().unwrap();
+    // Listed first: one that says yes and then never how many are attached (it holds the
+    // connection till the list is done), and one that takes connections and never answers;
+    // then one that answers.
+    use std::os::unix::net::UnixListener;
+    let acked = UnixListener::bind(dir.join("a-acked")).unwrap();
+    let _silent = UnixListener::bind(dir.join("a-silent")).unwrap();
+    let live = UnixListener::bind(dir.join("b-live")).unwrap();
+    let ack = |listener: UnixListener| {
+        let (mut sock, _) = listener.accept().unwrap();
         let mut length = [0; 4];
         sock.read_exact(&mut length).unwrap();
         let mut hello = vec![0; u32::from_be_bytes(length) as usize];
         sock.read_exact(&mut hello).unwrap();
         sock.write_all(&encode(&Reply::Ok, MAX_CTRL).unwrap())
             .unwrap();
-        sock.write_all(&encode(&2u32, MAX_CTRL).unwrap()).unwrap();
+        sock
+    };
+    let holds = std::thread::spawn(move || ack(acked));
+    let answers = std::thread::spawn(move || {
+        ack(live)
+            .write_all(&encode(&2u32, MAX_CTRL).unwrap())
+            .unwrap();
     });
     let listed = host.said("sessions", &[]);
     assert_eq!(listed, (Some(0), "b-live\tattached\n".into()));
     answers.join().unwrap();
+    drop(holds.join().unwrap());
 }
 
 #[test]

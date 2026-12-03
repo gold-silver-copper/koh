@@ -1049,8 +1049,11 @@ mod tests {
         let served = tokio::spawn(client(sock, shared));
         send_msg(&mut peer, &Hello::Screen, MAX_CTRL).await.unwrap();
         let reply = recv_msg::<Reply>(&mut peer, MAX_CTRL).await.unwrap();
-        assert!(matches!(reply, Reply::Err { .. }), "{reply:?}");
+        assert!(matches!(reply, Reply::Err { code: 1, .. }), "{reply:?}");
         served.await.unwrap();
+        let mut rest = Vec::new();
+        peer.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "{} bytes after the refusal", rest.len());
     }
 
     #[tokio::test(start_paused = true)]

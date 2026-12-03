@@ -74,7 +74,10 @@ session, list them (`koh sessions`) and read a screen (`koh output`): they are t
   regardless of the file), `clients` is read anew on each request, so removing its last valid
   line takes effect on its next request: what it already started goes on, while a
   refused request closes its connection, hanging up any command still streaming on that same
-  connection.
+  connection. A FIFO `clients` is read anew per request, and what its writer has written so
+  far is the list (an unfinished last line is not read). Its writer must write each line whole
+  in one write of at most `PIPE_BUF` (4096) bytes: a line torn across writes can be misread by
+  the next request (a torn `# name ID` comment read as `name ID`). Not defended: torn writes.
 - **No deadline once a key is proved.** The 10 s are for the proof alone: after it, the request
   itself may come as slowly as its sender likes, and a connection that has proved a key may
   stay, asking nothing, for as long as it is kept alive. So a client with any allowed key can

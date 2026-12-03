@@ -12,7 +12,9 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
   else `$XDG_CONFIG_HOME/koh`, else `~/.config/koh`; the two lists are yours to edit; koh only
   reads them). An allowed key is the server's
   user; any `clients` line that is not `NAME ID` grants no access and is ignored (a non-UTF-8
-  `clients` file is rejected whole).
+  `clients` file is rejected whole). A FIFO `clients` is read anew per request, and what its
+  writer has written so far is the list; write each line whole in one write of at most
+  `PIPE_BUF` (4096) bytes, as koh does not defend against a line torn across writes.
 - **Layer 2 — Raw Streams (no PTY):**
   - `koh exec`: raw separate stdout/stderr, binary-clean, stdin EOF, and process-group hangup
     (SIGHUP to the group, a 2 s wait, then SIGKILL to the group before reaping the leader, so

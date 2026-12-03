@@ -218,7 +218,17 @@ pub fn parse_relay_url(s: &str) -> Result<RelayUrl> {
 
 fn read_list(key_file: Option<&Path>, name: &str) -> Result<String> {
     let path = config_dir(key_file)?.join(name);
-    match fuxix::open(&path, false).and_then(std::io::read_to_string) {
+    let mut text = Vec::new();
+    // A FIFO whose writer has said nothing more yet: what it said is the list, not waited for,
+    // and a pause is not a line end, so its unfinished last line is dropped.
+    let read = fuxix::open(&path, false).and_then(|mut f| match f.read_to_end(&mut text) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            text.truncate(text.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
+            Ok(())
+        }
+        read => read.map(drop),
+    });
+    match read.and_then(|_| String::from_utf8(text).map_err(std::io::Error::other)) {
         Ok(t) => Ok(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(KohError::failed(format!("read {}: {e}", path.display()))),

@@ -477,38 +477,41 @@ impl Shared {
         }
         let due = |at: Instant| (at + RESIZES).saturating_duration_since(Instant::now());
         let wait = state.resized.map_or(Duration::ZERO, due);
-        drop(state);
         if wait.is_zero() {
-            return self.resized();
+            return self.resized(&mut state);
         }
         let shared = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
-            shared.resized();
+            shared.resized(&mut shared.lock());
         });
     }
 
-    /// Each client drawn for the size it said last, if it is another, and woken; the screen made the
-    /// size last asked for, if it is not, and each client woken.
-    fn resized(&self) {
-        let mut state = self.lock();
+    /// The pty told the size last asked for, pixels too, and the screen made its cells if it is
+    /// not; each client drawn for the size it said last; and woken once if either changed its
+    /// cells.
+    fn resized(&self, state: &mut State) {
         state.resized = Some(Instant::now());
+        let asked = state.asked.take();
+        let screen = asked.map(ViewSize::cells).filter(|&cells| {
+            let shown = state.term.shown();
+            (shown.cols(), shown.rows()) != cells
+        });
+        if let Some(size) = asked {
+            // (A pty that takes no size is one whose program has gone: nothing is to be told.)
+            let _ = fuxix::set_winsize(&self.master, size.tty());
+        }
+        if let Some((cols, rows)) = screen {
+            state.term.resize(cols, rows);
+        }
         for out in state.outs.values_mut() {
-            if let Some(size) = out.asked.take()
-                && std::mem::replace(&mut out.size, size).cells() != size.cells()
-            {
+            // (Each client's size is taken, whatever the screen did.)
+            let size = out.asked.take();
+            let other = size
+                .is_some_and(|size| std::mem::replace(&mut out.size, size).cells() != size.cells());
+            if other || screen.is_some() {
                 out.wake.notify_one();
             }
-        }
-        let Some(size) = state.asked.take() else {
-            return;
-        };
-        let (cols, rows) = size.cells();
-        let shown = state.term.shown();
-        if (shown.cols(), shown.rows()) != (cols, rows) {
-            state.term.resize(cols, rows);
-            let _ = fuxix::set_winsize(&self.master, size.tty());
-            state.outs.values().for_each(|out| out.wake.notify_one());
         }
     }
 
@@ -758,6 +761,32 @@ mod tests {
             full.iter().all(|full| (10..=most).contains(full)),
             "{full:?} of {most}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_same_cells_in_other_pixels_reach_the_pty_and_draw_nothing_anew() {
+        // Attached at 80x24 in pixels A, then the same cells in pixels B: the program's pty is
+        // told B; the screen, the same, is drawn nothing anew.
+        let a = ViewSize {
+            xpixel: 800,
+            ypixel: 480,
+            ..size(80, 24)
+        };
+        let (master, slave) = fuxix::pty(a.tty()).unwrap();
+        let (writes, _) = pipe::pipe().unwrap();
+        let shared = Shared::new(Term::new(80, 24), master, writes);
+        let (id, _) = shared.attach(a);
+        assert!(!shared.take(id).unwrap().0.is_empty());
+        tokio::time::sleep(RESIZES * 2).await;
+        let b = ViewSize {
+            xpixel: 1600,
+            ypixel: 960,
+            ..a
+        };
+        shared.resize(id, b);
+        tokio::time::sleep(RESIZES * 2).await;
+        assert_eq!(fuxix::winsize(&slave).unwrap(), b.tty());
+        assert!(shared.take(id).unwrap().0.is_empty());
     }
 
     #[test]
@@ -1028,7 +1057,7 @@ mod tests {
         shared.end(3);
         let resized = || {
             shared.resize(0, size(100, 30));
-            shared.resized();
+            shared.resized(&mut shared.lock());
         };
         let next = after_a_held_frame(shared.clone(), resized).await;
         assert!(

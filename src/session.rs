@@ -570,8 +570,7 @@ async fn client(mut sock: UnixStream, shared: Arc<Shared>) {
             let screen = {
                 let state = shared.lock();
                 let alt = state.term.shown().is_alt();
-                let files = fux_vt::files::render(&state.term, alt);
-                files.map(|files| files.screen).unwrap_or_default()
+                fux_vt::files::text(&state.term, alt).unwrap_or_default()
             };
             // (A screen too long to send is refused: it is not said yes to and then not sent.)
             let screen = encode(&screen, MAX_CTRL).map_err(|e| {

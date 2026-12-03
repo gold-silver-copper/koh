@@ -1284,27 +1284,6 @@ mod tests {
         }
     }
 
-    /// A terminal that says so as it is first written.
-    struct Tells(File, Option<std::sync::mpsc::Sender<()>>);
-
-    impl Write for Tells {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if let Some(told) = self.1.take() {
-                let _ = told.send(());
-            }
-            self.0.write(bytes)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl std::os::fd::AsFd for Tells {
-        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-            self.0.as_fd()
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_last_screen_the_terminal_could_not_be_written_is_not_said_to_be_shown() {
         // The terminal takes the session's screen being entered, and then fails as the last
@@ -1327,6 +1306,27 @@ mod tests {
         // The terminal takes nothing for now (a full pipe) as the writer is saying there is no
         // link, and koh leaves meanwhile: the screen is entered whole, nothing of what was to be
         // said on it is written, and the terminal is put back.
+        /// A terminal that says so as it is first written.
+        struct Tells(File, Option<std::sync::mpsc::Sender<()>>);
+
+        impl Write for Tells {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some(told) = self.1.take() {
+                    let _ = told.send(());
+                }
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl std::os::fd::AsFd for Tells {
+            fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+                self.0.as_fd()
+            }
+        }
+
         let (read, write) = pipe();
         let write = own(write);
         let mut fill = own(write.try_clone().unwrap());

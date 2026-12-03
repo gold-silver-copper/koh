@@ -805,6 +805,7 @@ mod tests {
         shared.resize(id, size(60, 18));
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(49)).await;
+        tokio::task::yield_now().await;
         assert_eq!(shown(), (90, 24));
         tokio::time::sleep(Duration::from_millis(1)).await;
         tokio::task::yield_now().await;

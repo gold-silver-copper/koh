@@ -769,6 +769,49 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_resize_of_a_viewers_cells_and_the_screens_wakes_it_once() {
+        let shared = shared();
+        let (id, wake) = shared.attach(size(80, 24));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Two waiting on its wake before it says new cells, which the screen is made too: one
+        // of them is woken, not both. (Both wait first: a wake with none waiting is kept as one.)
+        let mut waits = [wake.notified(), wake.notified()].map(Box::pin);
+        for wait in &mut waits {
+            assert!(!wait.as_mut().enable());
+        }
+        shared.resize(id, size(100, 30));
+        assert_eq!(shared.lock().term.shown().cols(), 100);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let woken = waits
+            .iter_mut()
+            .map(|wait| wait.as_mut().poll(&mut cx).is_ready())
+            .filter(|&ready| ready)
+            .count();
+        assert_eq!(woken, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sizes_asked_within_50_ms_of_a_resize_are_applied_50_ms_after_it_the_last_of_them() {
+        let shared = shared();
+        let shown = || {
+            let state = shared.lock();
+            (state.term.shown().cols(), state.term.shown().rows())
+        };
+        let (id, _) = shared.attach(size(80, 24));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shared.resize(id, size(90, 24));
+        assert_eq!(shown(), (90, 24));
+        shared.resize(id, size(70, 20));
+        shared.resize(id, size(60, 18));
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(49)).await;
+        assert_eq!(shown(), (90, 24));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(shown(), (60, 18));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_same_cells_in_other_pixels_reach_the_pty_and_draw_nothing_anew() {
         // Attached at 80x24 in pixels A, then the same cells in pixels B: the program's pty is
         // told B; the screen, the same, is drawn nothing anew.

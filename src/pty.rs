@@ -257,9 +257,12 @@ pub(crate) fn code_of(status: std::process::ExitStatus) -> i32 {
 
 /// A program that did not start, as `what`: not found (127), or that cannot be started (126).
 pub(crate) fn spawn_error(what: &str) -> impl FnOnce(std::io::Error) -> KohError {
-    move |e| match e.kind() {
-        std::io::ErrorKind::NotFound => KohError::new(Exit::NOT_FOUND, format!("{what}: {e}")),
-        _ => KohError::new(Exit::CANNOT_START, format!("{what}: {e}")),
+    move |e| {
+        let code = match e.kind() {
+            std::io::ErrorKind::NotFound => Exit::NOT_FOUND,
+            _ => Exit::CANNOT_START,
+        };
+        KohError::new(code, format!("{what}: {e}"))
     }
 }
 

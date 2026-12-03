@@ -25,7 +25,7 @@ use crate::net::{
 use crate::proto::{
     Connect, ExecServerMsg, LAST_SCREEN, MAX_CHUNK, MAX_CTRL, Reply, Request, VIEW_CHUNK,
     VIEW_FRAME, ViewInput, ViewOutput, ViewSize, encode, is_valid_term, recv_msg, recv_msg_opt,
-    send_frame, send_msg,
+    send_framed, send_msg,
 };
 use crate::{Exit, KohError, Result};
 
@@ -178,7 +178,7 @@ impl Client {
             .0
             .as_mut()
             .ok_or_else(|| KohError::failed("no stream"))?;
-        send_frame(send, &bytes)
+        send_framed(send, &bytes)
             .await
             .map_err(|e| close_error(&self.conn).unwrap_or(e))?;
         let reply: Reply = recv_msg(&mut recv, MAX_CTRL)
@@ -295,7 +295,7 @@ impl Client {
     /// One run: the request and the server's answer to it; none if the link is not there, to be
     /// tried again. What goes wrong otherwise is the last word: the server's refusal, or its
     /// refusal of this key.
-    async fn attach(&self, asks: &Connect) -> Attaching {
+    async fn attach(&self, asks: &Connect) -> Result<Option<(SendStream, RecvStream)>> {
         let asked = async {
             let (mut send, mut recv) = open_authed_stream(&self.conn, &self.secret).await?;
             send_msg(&mut send, &Request::Connect(asks.clone()), MAX_CTRL).await?;
@@ -313,7 +313,7 @@ impl Client {
     /// A run after a link went: a new stream on the connection if it lives (iroh may have
     /// moved it), and on a new connection of the same endpoint if it does not, or brings no
     /// answer in five seconds. On the new connection it has five seconds to be answered too.
-    async fn attach_again(&mut self, asks: &Connect) -> Attaching {
+    async fn attach_again(&mut self, asks: &Connect) -> Result<Option<(SendStream, RecvStream)>> {
         let answer = Duration::from_secs(5);
         if self.conn.close_reason().is_none() {
             match tokio::time::timeout(answer, self.attach(asks)).await {
@@ -369,8 +369,7 @@ impl Client {
                 _ = terminate.recv() => 0,
             }
         };
-        let screen = Screen::new(opts.session.is_some());
-        let mut console = Console::open(input, output, screen)?;
+        let mut console = Console::open(input, output, opts.session.is_some())?;
         // Told to end (its terminal closed, as a rule), koh leaves as if its user had.
         let (mut ended, now) = tokio::select! {
             ended = self.session(opts, &mut console) => (ended, false),
@@ -467,9 +466,6 @@ impl Client {
         }
     }
 }
-
-/// What a run gives: its stream; none if the link is not there; or the last word.
-type Attaching = Result<Option<(SendStream, RecvStream)>>;
 
 /// Waits, `LAST_SCREEN` at most, until the writer has written all it was handed: why it did not, if
 /// it did not (the writer gone, as a write failed, or the time up).
@@ -617,13 +613,6 @@ struct Program {
 }
 
 impl Screen {
-    fn new(session: bool) -> Self {
-        match session {
-            true => Self::Session { entered: false },
-            false => Self::Program(Program::default()),
-        }
-    }
-
     /// What puts back what was written since the terminal last was put back: as the link is lost
     /// (a session's screen stays, its modes off and koh's flags emptied), or as koh `leaving`.
     fn back(&mut self, leaving: bool) -> String {
@@ -633,32 +622,32 @@ impl Screen {
             Self::Session { .. } => format!("{CUT}{MODES}\x1b[=0;1u"),
             Self::Program(program) => {
                 let pushed = std::mem::take(&mut program.pushed);
-                let wipe = if leaving && program.said {
-                    "\r\x1b[K"
-                } else {
-                    ""
-                };
-                match std::mem::take(&mut program.drawn) {
-                    true => reset(&pushed) + wipe,
-                    false => wipe.to_string(),
+                let drawn = std::mem::take(&mut program.drawn);
+                let mut left = if drawn { reset(&pushed) } else { String::new() };
+                if leaving && program.said {
+                    left.push_str("\r\x1b[K");
                 }
+                left
             }
         }
     }
 }
 
 /// The terminal's writer: writes what it is handed and, as it ends (`puts` closed), puts back what
-/// was written (not handed) on its `screen`. On a session's, once koh is `leaving`, the drawing
+/// was written (not handed) on its screen. In a `session`, once koh is `leaving`, the drawing
 /// being written and all that waits are dropped, and the terminal put back next; a program's
 /// output with no session is all written. While there is no link a session's screen stays, its
 /// modes off, saying so on its bottom row.
 fn write_terminal(
     mut puts: mpsc::Receiver<Put>,
     mut out: impl Write + std::os::fd::AsFd,
-    mut screen: Screen,
+    session: bool,
     leaving: &AtomicBool,
 ) {
-    let session = matches!(screen, Screen::Session { .. });
+    let mut screen = match session {
+        true => Screen::Session { entered: false },
+        false => Screen::Program(Program::default()),
+    };
     let (gone, all) = (|| session && leaving.load(Ordering::Relaxed), || false);
     while let Some(put) = puts.blocking_recv() {
         if gone() {
@@ -719,12 +708,11 @@ struct Pushed {
 impl Pushed {
     fn saw(&mut self, piece: &[u8]) {
         let joined;
-        let mut rest = match self.cut.is_empty() {
-            true => piece,
-            false => {
-                joined = [std::mem::take(&mut self.cut).as_slice(), piece].concat();
-                joined.as_slice()
-            }
+        let mut rest = if self.cut.is_empty() {
+            piece
+        } else {
+            joined = [std::mem::take(&mut self.cut).as_slice(), piece].concat();
+            joined.as_slice()
         };
         while let Some(at) = rest.iter().position(|&b| b == 0x1b) {
             let sequence = rest.get(at..).unwrap_or_default();
@@ -776,7 +764,7 @@ impl Pushed {
 
 impl Console {
     /// Makes the terminal raw, and starts its reader and its writer.
-    fn open(input: File, output: File, screen: Screen) -> Result<Console> {
+    fn open(input: File, output: File, session: bool) -> Result<Console> {
         let tty = input.try_clone().map_err(terminal_error)?;
         let raw = tty.try_clone().and_then(|tty| fuxix::raw_mode(tty, b""));
         let raw = raw.map_err(terminal_error)?;
@@ -813,7 +801,7 @@ impl Console {
         let (leaving, output) = (Arc::new(AtomicBool::new(false)), own(output));
         let writer = std::thread::spawn({
             let leaving = leaving.clone();
-            move || write_terminal(written, output, screen, &leaving)
+            move || write_terminal(written, output, session, &leaving)
         });
         Ok(Console {
             raw,
@@ -1260,7 +1248,7 @@ mod tests {
         let leaving = Arc::new(AtomicBool::new(false));
         let writer = std::thread::spawn({
             let leaving = leaving.clone();
-            move || write_terminal(handed, out, Screen::new(framed), &leaving)
+            move || write_terminal(handed, out, framed, &leaving)
         });
         (puts, leaving, writer)
     }
@@ -1348,7 +1336,7 @@ mod tests {
             ypixel: 0,
         };
         let (master, slave) = fuxix::pty(size).unwrap();
-        let console = Console::open(slave.try_clone().unwrap(), slave, Screen::new(true)).unwrap();
+        let console = Console::open(slave.try_clone().unwrap(), slave, true).unwrap();
         let out = &console.out;
         out.send(Put::Drawn(vec![b'x'; 1 << 20])).await.unwrap();
         out.send(Put::Drawn(b"y".to_vec())).await.unwrap();

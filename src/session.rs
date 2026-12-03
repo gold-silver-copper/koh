@@ -588,9 +588,8 @@ async fn attached(sock: impl AsyncRead + AsyncWrite, size: ViewSize, shared: Arc
     }
     let (id, wake) = shared.attach(size);
     let drawn = async {
-        // (What changes once it was taken wakes this, its wake kept until then: sending a frame
-        // is no cause to take another. Once the program has ended, frames are taken until one is
-        // empty, a resize that came while one was sent drawn too, and then the code is sent.)
+        // (Taken again when woken by a change since the last take, not because one was sent. Once
+        // the program has ended, taken until empty (a resize may come as one is sent), then Exit.)
         while let Some((bytes, ended)) = shared.take(id) {
             for piece in bytes.chunks(VIEW_CHUNK) {
                 send_msg(&mut to, &ViewOutput::Bytes(piece), VIEW_FRAME).await?;

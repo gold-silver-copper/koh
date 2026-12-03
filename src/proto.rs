@@ -209,7 +209,7 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8], max: usize) -> Result<T> {
 }
 
 /// Write one message as `encode` made it, in one write.
-pub async fn send_frame(stream: &mut (impl AsyncWrite + Unpin), framed: &[u8]) -> Result<()> {
+pub async fn send_framed(stream: &mut (impl AsyncWrite + Unpin), framed: &[u8]) -> Result<()> {
     let written = stream.write_all(framed).await;
     written.map_err(|e| KohError::unreachable(format!("write: {e}")))
 }
@@ -220,7 +220,7 @@ pub async fn send_msg<T: Serialize>(
     value: &T,
     max: usize,
 ) -> Result<()> {
-    send_frame(stream, &encode(value, max)?).await
+    send_framed(stream, &encode(value, max)?).await
 }
 
 /// Read and decode one length-prefixed postcard frame, returning `Ok(None)` on clean EOF (a

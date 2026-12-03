@@ -625,7 +625,7 @@ async fn a_message_with_more_after_it_is_no_message() {
     let mut body = postcard::to_allocvec(&none).unwrap();
     body.push(0);
     let framed = [&(body.len() as u32).to_be_bytes()[..], &body].concat();
-    koh::proto::send_frame(&mut send, &framed).await.unwrap();
+    koh::proto::send_framed(&mut send, &framed).await.unwrap();
     // The server reads no request in it, and answers none: it closes the connection.
     let answer = recv_msg::<koh::proto::Reply>(&mut recv, MAX_CTRL);
     let answer = tokio::time::timeout(Duration::from_secs(20), answer).await;

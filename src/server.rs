@@ -510,7 +510,7 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
         return Ok(());
     };
     let until = until.unwrap_or_else(|| Instant::now() + LAST_SCREEN);
-    let exit: ViewOutput = ViewOutput::Exit(code_of(status));
+    let exit = ViewOutput::<&[u8]>::Exit(code_of(status));
     let _ = timeout_at(until, send_msg(send, &exit, VIEW_FRAME)).await;
     Ok(())
 }

@@ -160,10 +160,13 @@ pub fn load_or_create_key(role: Role, explicit: Option<&Path>) -> Result<SecretK
     }
 }
 
-/// Holds the server key for one server, until the file this returns is dropped (or its process
-/// ends, however it ends). A second server on the key is refused: it would have the same
-/// endpoint id, and each client connection would reach one or the other, each with its own
-/// commands. The lock is on a file beside the key, which stays: its being there says nothing.
+/// Holds the server key for one server, until the lock goes: when the file this returns is closed
+/// (dropped, or its process ends, however it ends) and so is each copy a fork of the process
+/// made, which the child closes at its exec (the file is close-on-exec). So after a hard kill,
+/// restarts can be refused until the last child forked just then execs or exits. A second
+/// server on the key is refused: it would have the same endpoint id, and each client connection
+/// would reach one or the other, each with its own commands. The lock is on a file beside the
+/// key, which stays: its being there says nothing.
 pub fn hold_for_serving(explicit: Option<&Path>) -> Result<File> {
     let key = key_path(Role::Server, explicit)?;
     let name = key
@@ -215,7 +218,17 @@ pub fn parse_relay_url(s: &str) -> Result<RelayUrl> {
 
 fn read_list(key_file: Option<&Path>, name: &str) -> Result<String> {
     let path = config_dir(key_file)?.join(name);
-    match fuxix::open(&path, false).and_then(std::io::read_to_string) {
+    let mut text = Vec::new();
+    // A FIFO whose writer has said nothing more yet: what it said is the list, not waited for,
+    // and a pause is not a line end, so its unfinished last line is dropped.
+    let read = fuxix::open(&path, false).and_then(|mut f| match f.read_to_end(&mut text) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            text.truncate(text.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
+            Ok(())
+        }
+        read => read.map(drop),
+    });
+    match read.and_then(|_| String::from_utf8(text).map_err(std::io::Error::other)) {
         Ok(t) => Ok(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(KohError::failed(format!("read {}: {e}", path.display()))),

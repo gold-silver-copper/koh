@@ -17,6 +17,22 @@ binary, its tests and the fuzz targets share code, and any release may change it
 
 ### Changed
 
+- A session is drawn from its emulator's state, never passed through (README, *Your terminal
+  is yours*): each terminal attached is sent what changed since it was sent last (`fux-vt`'s
+  `Term::frame`), at its own size, on the alternate screen behind a keyboard-flags entry of
+  koh's own; a slow one skips what it had no time for (no 1 MiB backlog). Your title, colours,
+  tab stops, scroll region, autowrap, scrollback and the flags beneath koh's are never touched,
+  nor your main screen while there is no link; the emulator answers the program. Leaving puts
+  the terminal back before anything still to be written, but a program's last screen (ten
+  seconds at most); `Ctrl-] .` is heard at once without a link. Sizes apply at most every 50 ms.
+- **The protocol is `koh/24`**: clients and servers before this do not work with it. A session
+  started by a koh before this one cannot be attached (it says so, and draws nothing); it ends
+  with its program. A session whose program has ended gives each client attached ten seconds
+  (was two) to be sent its last screen and code.
+- Leaving no longer brings back a title the terminal had put aside (`CSI 23;2t`: koh puts none
+  aside, so it popped one of the user's) nor resets the cursor's colour (OSC 112). With no
+  session, the program may change your terminal's title, colours and keyboard flags as if run
+  in it directly, as with ssh; the README now says so.
 - `koh connect` with no `--session`: what is typed while there is no link is dropped when the
   program is run anew on reconnect, not typed into the fresh run. With `--session NAME` (the same
   program attached to again) it is still typed when the link is back.
@@ -30,6 +46,32 @@ binary, its tests and the fuzz targets share code, and any release may change it
   with the ID that `koh id server` prints on the server. In `servers` the first line of a name
   wins: edit its line, do not append a second. In `clients` every valid line allows its ID: to
   stop allowing a key, delete its line.
+
+### Fixed
+
+- A session no longer loses what its program wrote last as it ended (on Linux, under load): it
+  reads the pty until it is closed. If what the program started keeps it open, the session stops
+  reading at the first of: 1 MiB more read since the program's end; or, one second after the end
+  (a fixed deadline, not reset by output), once the pty holds nothing more (what it holds then
+  is read). What the kernel hands koh later than that, while something may still hold the pty,
+  is lost: koh cannot tell a held pty from a late one. A program whose output never stops is
+  still seen to end, and many clients connecting at once hold up neither the reading nor the
+  deadline.
+- A session serves 64 connections at once at most (past that, one is closed unanswered) and
+  closes one that says nothing for five seconds: connections that come and go, or stay silent,
+  no longer pile up in it.
+- `koh connect` with no `--session` no longer loses what its program wrote last as it ended (on
+  Linux, under load): it reads the pty as a session does, with the same bounds. From when koh
+  sees the program's end, what is still to be sent, its code too, has ten seconds: a client
+  that takes nothing more is not waited on for ever. What is typed then is dropped.
+- A session's program is told a new size that changes only the pixels, not the cells (a font
+  change): before, the size was dropped when the cells were the same.
+- A `clients` file that is a FIFO whose writer is still open no longer fails every connection
+  with `Resource temporarily unavailable`: what has been written so far is the list, up to its
+  last whole line. Write each line whole, in one write of at most 4096 bytes (README).
+- When koh cannot wait on a program it ran (`koh exec`, or `koh connect` with no session), the
+  client gets code 1, with the reason on `koh exec`'s stderr or in `koh serve`'s log, instead of
+  the program's group being hung up and `koh exec` saying no code came.
 
 ## [0.20.0] — 2026-11-29
 

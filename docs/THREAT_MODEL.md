@@ -62,8 +62,8 @@ session, list them (`koh sessions`) and read a screen (`koh output`): they are t
   what the program does not take waits in QUIC's window and the pty's buffer, not in koh. What
   the program draws is sent 8 KiB a message as the link takes it, and nothing of it is kept. A
   message that is more than it should be, or one that has bytes after it, ends the stream.
-  A session keeps its screen and no history, and at most 1 MiB not yet taken for each client
-  attached: past that it is dropped, and the client is sent the screen anew in its place. A
+  A session keeps its screen and no history, and for each client attached what it sent it last
+  (a screen's cells, cursor and modes): it is sent what changed since, as it takes it. A
   session's name is one plain word of at most 64 bytes, and names its socket.
 - **Not bounded:** what a command or a program it runs uses.
 - **Allowlist (`clients`).** Every line must be `NAME ID` (plus blank lines and `#` comments).
@@ -74,7 +74,10 @@ session, list them (`koh sessions`) and read a screen (`koh output`): they are t
   regardless of the file), `clients` is read anew on each request, so removing its last valid
   line takes effect on its next request: what it already started goes on, while a
   refused request closes its connection, hanging up any command still streaming on that same
-  connection.
+  connection. A FIFO `clients` is read anew per request, and what its writer has written so
+  far is the list (an unfinished last line is not read). Its writer must write each line whole
+  in one write of at most `PIPE_BUF` (4096) bytes: a line torn across writes can be misread by
+  the next request (a torn `# name ID` comment read as `name ID`). Not defended: torn writes.
 - **No deadline once a key is proved.** The 10 s are for the proof alone: after it, the request
   itself may come as slowly as its sender likes, and a connection that has proved a key may
   stay, asking nothing, for as long as it is kept alive. So a client with any allowed key can
@@ -86,9 +89,10 @@ session, list them (`koh sessions`) and read a screen (`koh output`): they are t
 A wrong endpoint id, or a host someone else now controls.
 
 - **A terminal from it** (`koh connect`) is what a terminal's output is, and no more (a
-  session's redraw is that too: the server makes it, and may make it what it likes). What
+  session's drawing is that too: the server makes it, and may make it what it likes). What
   the server sends as drawn is written to the user's terminal as it came, 16 KiB a message;
-  koh reads none of it but for whether it pushes keyboard flags, and nothing of it is a file,
+  with no session koh reads none of it but for whether it pushes keyboard flags (a session's
+  it does not read at all: the one entry it pops there is its own), and nothing of it is a file,
   a folder, a script or a command on the client. Beside those bytes koh takes one thing from
   the server: the last word, a number, which is the exit code (what is no code of a process
   is 1).
@@ -113,15 +117,27 @@ A wrong endpoint id, or a host someone else now controls.
     `ssh` to that server or `cat` of a file from it;
   - reach any bug the terminal's parser has.
 
-  koh undoes what a program commonly turns on, in one string (`src/client.rs`, `reset`): what was
-  cut is ended (CAN, ST), then the frame, the scroll region, the mouse, marked pastes, the
-  focus reports, the keys' modes, the cursor's shape and colour, the colours of text, a link
-  left open, the alternate screen and the title; and one level of keyboard flags, if the
-  program pushed any (where it pushed none, none is taken back: they would be the user's
-  shell's). It is written when the link is lost, and
-  at every end of `koh connect` short of `kill -9`. What a server turned on beyond that list
-  (a character set, keyboard flags set aside more than once) stays until the user types
-  `reset`.
+  That is what a run with no session can do. A session's program reaches none of it: its bytes
+  go to the session's emulator, and what the user's terminal is sent is koh's drawing of that
+  (`fux_vt::Term::frame`), whose every sequence is one of a few (cursor moves, SGR, erasing in
+  a row, text, a link, the input modes, the cursor's shape and showing, keyboard flags assigned
+  to koh's own entry, synchronized output), on the alternate screen. Its title, clipboard,
+  images and notices are dropped; it can still show any text anywhere on that screen, ring the
+  bell and make links. (That is what koh's server sends; the client does not check it, so a
+  server that is not koh, or someone else's, can send what it likes, as above.)
+
+  koh undoes what a program commonly turns on, in one string (`src/client.rs`,
+  `write_terminal`), from what was written to the terminal (not what was handed to be): what was
+  cut is ended (CAN, ST), then the frame, the scroll region (with no session: a session never
+  sets one), the mouse, marked pastes, the focus reports, the keys' modes, the cursor's shape,
+  the pen, a link left open and the alternate screen; and the keyboard flags the program pushed
+  and did not pop, on each screen (where it pushed none, none is taken back: they would be the
+  user's shell's), in a session koh's own entry only, before any drawing still to be written.
+  It is written at every end of `koh connect` short of `kill -9` (a terminal that takes nothing
+  then is given a second once koh is told to end), and with no session when the link is lost.
+  What a server set beyond that list (the title, the colours, the cursor's colour, a character
+  set, flags popped beneath its own, a full reset that takes the scrollback) stays, as it would
+  after ssh, until the user's terminal is set again (`reset`); in a session it was never sent.
 - **A command's output from it** (`koh exec`) is written to the client's stdout and stderr as
   it came, as ssh writes it: escape sequences included, if those are a terminal.
 - **It learns** what is typed into `koh connect` and reaches it (what was typed while there

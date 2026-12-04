@@ -7,12 +7,14 @@ screen.
 
 Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,150 non-test Rust lines in `src/*.rs`, down from ~22,000):
 
-- **Layer 1 — Transport & Auth:** iroh QUIC (`koh/23`) with TLS-bound Ed25519 client proofs,
+- **Layer 1 — Transport & Auth:** iroh QUIC (`koh/24`) with TLS-bound Ed25519 client proofs,
   using `client.key`, `server.key`, `servers` and `clients` in its config dir (`$KOH_CONFIG_DIR`,
   else `$XDG_CONFIG_HOME/koh`, else `~/.config/koh`; the two lists are yours to edit; koh only
   reads them). An allowed key is the server's
   user; any `clients` line that is not `NAME ID` grants no access and is ignored (a non-UTF-8
-  `clients` file is rejected whole).
+  `clients` file is rejected whole). A FIFO `clients` is read anew per request, and what its
+  writer has written so far is the list; write each line whole in one write of at most
+  `PIPE_BUF` (4096) bytes, as koh does not defend against a line torn across writes.
 - **Layer 2 — Raw Streams (no PTY):**
   - `koh exec`: raw separate stdout/stderr, binary-clean, stdin EOF, and process-group hangup
     (SIGHUP to the group, a 2 s wait, then SIGKILL to the group before reaping the leader, so
@@ -30,7 +32,16 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
     login shell: `--shell`, else `$SHELL`, else `/bin/sh`) on a pty of the server's, of your
     terminal's size and with your `TERM`, and relays it, as ssh does: what it draws is written
     to your terminal as it comes, and what you type is typed into it. It ends with its program,
-    with its status (128 + N if signal N ended it).
+    with its status (128 + N if signal N ended it), and all it wrote: if what it started keeps
+    the pty open, koh reads on for a second after its end (1 MiB at most), and what the kernel
+    hands koh later than that is lost, as koh cannot tell a held pty from a late one.
+  - **With no session, your terminal is the program's, as with ssh.** Its bytes reach your
+    terminal unfiltered, so it can change what is your terminal's as if run in it directly:
+    the window's title, the colours (palette, foreground, background, the cursor's), the
+    keyboard's flags beneath its own (by popping more than it pushed), a full reset (RIS, which
+    also takes your scrollback). koh puts back only what a program commonly turns on (see
+    *Without a link*), not the title or the colours. A session's is not: see *Your terminal is
+    yours*.
   - Leave it with `Ctrl-] .` (`Ctrl-] Ctrl-]` types one Ctrl-]; any other key after it is
     typed after it). That is koh's one key, as `~.` is ssh's: `koh connect` reads it where you
     type it, in whatever form your terminal sends it, so it leaves with a link or without one,
@@ -52,13 +63,48 @@ Rewritten from scratch on `fux` 0.45, `fux-vt` 0.20 and `fuxix` 0.13 (about 3,15
     own on the server, `koh hold NAME`, that owns the pty, the program and a terminal emulator
     (`fux-vt`) of its screen; `koh serve` reaches it through a socket in a private folder
     (`$XDG_RUNTIME_DIR/koh/sessions/NAME`). Leaving or losing the link leaves the program
-    running. On every attach koh draws the screen as the emulator has it (its rows with their
-    colours, the alternate screen, each screen's saved cursor, the scroll region, the cursor
-    and its pen, and the modes the program set: bracketed paste, mouse, application keys),
-    then passes the program's bytes through; a client that
-    falls more than 1 MiB behind is sent the screen anew in place of what it missed. After a
-    lost link koh attaches again by itself. Any number of terminals may show one session. The
-    session ends when its program does, and its socket with it.
+    running. Your terminal is shown the session's screen as the emulator has it, never the
+    program's own bytes: each terminal attached is sent what changed since what it was sent
+    last (`fux-vt`'s `Term::frame`), when it can take more, so a slow link skips what it had
+    no time for and is never behind by more than a screen. After a lost link koh attaches
+    again by itself. Any number of terminals may show one session. The session ends when its
+    program does, and its socket with it.
+  - **Your terminal is yours** in a session. koh draws it on the alternate screen while
+    attached, as tmux does: cells (text, colours, links), the cursor, the modes and bell below.
+    - *Kept as they were*: your main screen and scrollback, the window's title and those put
+      aside, the colours (palette, foreground, background, the cursor's), the tab stops, the
+      scroll region, autowrap (no row is drawn wider than your terminal), the character sets
+      (a session's is drawn in ASCII), and the keyboard flags beneath koh's own entry (on each
+      screen). The program's resets, colours, titles and pops change the session's emulator
+      only. While there is no link the session's last screen stays, saying so on its bottom
+      row; nothing is written on your main screen. Assumed of your terminal as koh attaches:
+      no origin mode (DECOM) and no insert mode (IRM), as a shell leaves it.
+    - *Mirrored while attached*: the program's keyboard flags (in an entry koh pushes as it
+      attaches and pops as it leaves), mouse reports, marked pastes, focus reports, application
+      cursor keys and keypad, and the cursor's shape and whether it is shown. Leaving turns
+      those off, as ssh and tmux do: it shows the cursor, and leaves its shape the terminal's
+      default (koh cannot ask what they were). The bell is passed on.
+    - *Not yours to keep, in one case*: koh's keyboard-flags entry is pushed on the alternate
+      screen's stack; if a program left that stack full (kitty keeps eight a screen), kitty
+      drops its oldest entry for koh's, and popping koh's does not bring it back.
+    - *Dropped*: what the emulator does not draw: images (sixel, kitty's), the clipboard (OSC
+      52), notices, the title. A session's output is not in your terminal's own scrollback
+      (scroll it in the program, or read it with `koh output`), and what stays on the screen
+      when its program ends is gone with the alternate screen.
+    - *Terminals of other sizes* attached at once: the session is the size of the last one
+      attached or resized; each is drawn the part of it that it has room for, and what is
+      outside it is blank.
+    - *Leaving* puts the terminal back first, before any of the session's drawing still to be
+      written; a terminal that takes nothing for now (stopped) is put back once it takes again,
+      then, or within a second of koh being told to end (`TERM`, `HUP`, `INT`). Killed
+      (`kill -9`), koh cannot put it back: `reset` does. When the program ends, its last
+      screen is written before koh leaves (ten seconds at most; past that koh says it did not).
+    - A session started by an older koh cannot be attached by this one (it says so).
+    - *Answered by the session*: what the program asks of its terminal (its kind, the cursor's
+      place, the keyboard flags, the size) is answered by the emulator, not by yours. A
+      question about a colour the program did not set is answered for palette 16 to 255 as
+      xterm has them, and not at all for the others or the foreground and background (your
+      terminal's are not asked yet).
   - `koh sessions SERVER` lists the sessions that live (`NAME<TAB>attached|detached`), and
     `koh output SERVER --session NAME` prints the text of a session's screen.
 

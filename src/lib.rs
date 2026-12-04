@@ -5,6 +5,7 @@ pub mod client;
 pub mod keys;
 pub mod net;
 pub mod proto;
+mod pty;
 pub mod server;
 pub mod session;
 

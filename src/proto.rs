@@ -1,22 +1,32 @@
-//! Wire protocol for koh/23 over iroh QUIC bidirectional streams.
+//! Wire protocol for koh/24 over iroh QUIC bidirectional streams.
 //! Every message is length-prefixed (`u32` big-endian) postcard with strict byte bounds.
 
-use iroh::endpoint::{RecvStream, SendStream};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::{Exit, KohError, Result};
 
-/// ALPN for the `koh/23` wire protocol.
-pub const ALPN: &[u8] = b"koh/23";
+/// ALPN for the `koh/24` wire protocol.
+pub const ALPN: &[u8] = b"koh/24";
 
 pub const MAX_PROOF: usize = 512;
 pub const MAX_CTRL: usize = 1 << 20; // 1 MiB
-pub const MAX_FRAME: usize = 8 << 20; // 8 MiB
 pub const MAX_CHUNK: usize = 256 << 10; // 256 KiB
 /// The most bytes of one message on a terminal's stream, either way: a piece of what the program
 /// drew, or of what was typed.
 pub const VIEW_FRAME: usize = 16 << 10;
+/// The most bytes in one such message's `Bytes`, so that it is no longer than `VIEW_FRAME`.
+pub const VIEW_CHUNK: usize = VIEW_FRAME - 16;
+
+/// How long, once its program has ended, a terminal's last screen and the program's code have
+/// at most: to be sent by the server, and to be shown by the client.
+pub const LAST_SCREEN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether `term` is a `TERM` a client says and a server takes: printable, at most 64 bytes.
+pub fn is_valid_term(term: &str) -> bool {
+    term.len() <= 64 && term.bytes().all(|b| b.is_ascii_graphic())
+}
 
 /// TLS-bound client authentication proof sent first on every connection's first stream.
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,6 +151,12 @@ impl ViewSize {
             ypixel: self.ypixel,
         }
     }
+
+    /// Its columns and rows as a pty takes them (`tty`), which a screen is made.
+    pub fn cells(self) -> (usize, usize) {
+        let tty = self.tty();
+        (tty.cols.into(), tty.rows.into())
+    }
 }
 
 /// What a client sends on a terminal's stream: what was typed at its terminal, as it was typed;
@@ -152,25 +168,29 @@ pub enum ViewInput {
 }
 
 /// What a server sends on a terminal's stream: what the program wrote to its pty, as it wrote
-/// it; and at the end the program's exit code. A stream that ends without `Exit` was cut: the
-/// client comes again, and runs the program anew.
+/// it (a session's: koh's drawing of its screen, `fux_vt::Term::frame`); and at the end the
+/// program's exit code. A stream that ends without `Exit` was cut: the
+/// client comes again, and runs the program anew. (Sent, its bytes are borrowed: `&[u8]` is sent
+/// as `Vec<u8>` is.)
 #[derive(Debug, Serialize, Deserialize)]
-pub enum ViewOutput {
-    Bytes(Vec<u8>),
+pub enum ViewOutput<B = Vec<u8>> {
+    Bytes(B),
     Exit(i32),
 }
 
-/// A message as it is sent, without its length: refused when it is longer than `max`.
+/// A message as it is sent, its length first (`u32` big-endian): refused when it is longer than
+/// `max`.
 pub fn encode<T: Serialize>(value: &T, max: usize) -> Result<Vec<u8>> {
-    let bytes =
-        postcard::to_allocvec(value).map_err(|e| KohError::internal(format!("encode: {e}")))?;
-    if bytes.len() > max {
-        return Err(KohError::internal(format!(
-            "message exceeds bound ({} > {max})",
-            bytes.len()
-        )));
+    let mut framed = postcard::to_extend(value, vec![0; 4])
+        .map_err(|e| KohError::internal(format!("encode: {e}")))?;
+    let len = framed.len().saturating_sub(4);
+    let prefix = u32::try_from(len).ok().filter(|_| len <= max);
+    let prefix = prefix
+        .ok_or_else(|| KohError::internal(format!("message exceeds bound ({len} > {max})")))?;
+    if let Some(head) = framed.get_mut(..4) {
+        head.copy_from_slice(&prefix.to_be_bytes());
     }
-    Ok(bytes)
+    Ok(framed)
 }
 
 /// The message `bytes` are, and are all of: nothing may follow it, and it is no longer than `max`.
@@ -188,44 +208,34 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8], max: usize) -> Result<T> {
     }
 }
 
-/// Write one length-prefixed frame whose body is already encoded.
-pub async fn send_frame(stream: &mut SendStream, bytes: &[u8]) -> Result<()> {
-    let len = u32::try_from(bytes.len()).map_err(|_| KohError::internal("message too large"))?;
-    stream
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(|e| KohError::unreachable(format!("write length: {e}")))?;
-    stream
-        .write_all(bytes)
-        .await
-        .map_err(|e| KohError::unreachable(format!("write body: {e}")))?;
-    Ok(())
+/// Write one message as `encode` made it, in one write.
+pub async fn send_framed(stream: &mut (impl AsyncWrite + Unpin), framed: &[u8]) -> Result<()> {
+    let written = stream.write_all(framed).await;
+    written.map_err(|e| KohError::unreachable(format!("write: {e}")))
 }
 
 /// Encode and write one length-prefixed postcard frame.
-pub async fn send_msg<T: Serialize>(stream: &mut SendStream, value: &T, max: usize) -> Result<()> {
-    send_frame(stream, &encode(value, max)?).await
+pub async fn send_msg<T: Serialize>(
+    stream: &mut (impl AsyncWrite + Unpin),
+    value: &T,
+    max: usize,
+) -> Result<()> {
+    send_framed(stream, &encode(value, max)?).await
 }
 
-/// Read and decode one length-prefixed postcard frame, returning `Ok(None)` on clean EOF.
+/// Read and decode one length-prefixed postcard frame, returning `Ok(None)` on clean EOF (a
+/// read of none: iroh's stream gives that once it was finished and all of it read).
 pub async fn recv_msg_opt<T: DeserializeOwned>(
-    stream: &mut RecvStream,
+    stream: &mut (impl AsyncRead + Unpin),
     max: usize,
 ) -> Result<Option<T>> {
     let mut prefix = [0u8; 4];
     let mut read = 0usize;
-    while read < 4 {
-        let Some(slice) = prefix.get_mut(read..) else {
-            break;
-        };
+    while let Some(slice) = prefix.get_mut(read..).filter(|slice| !slice.is_empty()) {
         match stream.read(slice).await {
-            Ok(Some(0)) | Ok(None) => {
-                if read == 0 {
-                    return Ok(None);
-                }
-                return Err(KohError::unreachable("unexpected EOF reading frame length"));
-            }
-            Ok(Some(n)) => read += n,
+            Ok(0) if read == 0 => return Ok(None),
+            Ok(0) => return Err(KohError::unreachable("unexpected EOF reading frame length")),
+            Ok(n) => read += n,
             Err(e) => return Err(KohError::unreachable(format!("read length: {e}"))),
         }
     }
@@ -244,7 +254,10 @@ pub async fn recv_msg_opt<T: DeserializeOwned>(
 }
 
 /// Read and decode one required frame.
-pub async fn recv_msg<T: DeserializeOwned>(stream: &mut RecvStream, max: usize) -> Result<T> {
+pub async fn recv_msg<T: DeserializeOwned>(
+    stream: &mut (impl AsyncRead + Unpin),
+    max: usize,
+) -> Result<T> {
     recv_msg_opt(stream, max)
         .await?
         .ok_or_else(|| KohError::unreachable("connection closed before response"))
@@ -267,5 +280,12 @@ mod tests {
             };
             assert_eq!(answer.into_result().unwrap_err().code, Exit(code), "{said}");
         }
+    }
+
+    #[test]
+    fn what_is_drawn_is_read_as_it_was_sent_borrowed() {
+        let sent = encode(&ViewOutput::Bytes(&b"drawn"[..]), VIEW_FRAME).unwrap();
+        let read = decode::<ViewOutput>(&sent[4..], VIEW_FRAME).unwrap();
+        assert!(matches!(read, ViewOutput::Bytes(bytes) if bytes == b"drawn"));
     }
 }

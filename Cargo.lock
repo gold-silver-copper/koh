@@ -744,8 +744,8 @@ dependencies = [
 
 [[package]]
 name = "fux"
-version = "0.46.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#0c2e638490aa4772f87f14c389e54fe8e6a15a7e"
+version = "0.47.0"
+source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#71d34774659c3897d4b418fa8b5b4c829a8a9baa"
 dependencies = [
  "fux-vt",
  "fuxix",
@@ -753,13 +753,13 @@ dependencies = [
 
 [[package]]
 name = "fux-vt"
-version = "0.21.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#0c2e638490aa4772f87f14c389e54fe8e6a15a7e"
+version = "0.22.0"
+source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#71d34774659c3897d4b418fa8b5b4c829a8a9baa"
 
 [[package]]
 name = "fuxix"
 version = "0.13.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#0c2e638490aa4772f87f14c389e54fe8e6a15a7e"
+source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#71d34774659c3897d4b418fa8b5b4c829a8a9baa"
 
 [[package]]
 name = "generator"
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "koh"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "fux",
  "fux-vt",

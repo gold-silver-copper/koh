@@ -64,6 +64,14 @@ binary, its tests and the fuzz targets share code, and any release may change it
   Linux, under load): it reads the pty as a session does, with the same bounds. From when koh
   sees the program's end, what is still to be sent, its code too, has ten seconds: a client
   that takes nothing more is not waited on for ever. What is typed then is dropped.
+- A session's program is told a new size that changes only the pixels, not the cells (a font
+  change): before, the size was dropped when the cells were the same.
+- A `clients` file that is a FIFO whose writer is still open no longer fails every connection
+  with `Resource temporarily unavailable`: what has been written so far is the list, up to its
+  last whole line. Write each line whole, in one write of at most 4096 bytes (README).
+- When koh cannot wait on a program it ran (`koh exec`, or `koh connect` with no session), the
+  client gets code 1, with the reason on `koh exec`'s stderr or in `koh serve`'s log, instead of
+  the program's group being hung up and `koh exec` saying no code came.
 
 ## [0.20.0] — 2026-11-29
 

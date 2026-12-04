@@ -576,14 +576,14 @@ fn write_out(
 
 /// The terminal `output` is, opened anew to be written without waiting: O_NONBLOCK on a file
 /// description of koh's own, not on the one it shares with its shell. Where that cannot be done
-/// (on no Linux), `output` as it is.
+/// (on neither Linux nor Android), `output` as it is.
 fn own(output: File) -> File {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
         let path = format!("/proc/self/fd/{}", output.as_raw_fd());
-        // (O_NONBLOCK and O_NOCTTY, the same on Linux's x86-64 and arm64.)
+        // (O_NONBLOCK and O_NOCTTY, the same on every processor of Linux and Android koh runs on.)
         let opened = File::options()
             .write(true)
             .custom_flags(0o4000 | 0o400)

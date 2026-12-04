@@ -83,7 +83,11 @@ fn dir() -> Result<PathBuf> {
 }
 
 /// The most bytes a Unix socket's path may have, with the nul that ends it.
-const SUN_PATH: usize = if cfg!(target_os = "linux") { 108 } else { 104 };
+const SUN_PATH: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+    108
+} else {
+    104
+};
 
 fn socket(name: &str) -> Result<PathBuf> {
     if !is_safe_name(name) {
@@ -194,10 +198,10 @@ fn reserve(
 
 fn spawn_hold(name: &str, path: &Path) -> Result<std::os::unix::net::UnixStream> {
     let (listener, sock) = reserve(name, path)?;
-    // (On Linux the binary that runs, which may have been replaced by an upgrade since.)
-    #[cfg(target_os = "linux")]
+    // (On Linux and Android the binary that runs, which may have been replaced by an upgrade since.)
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let exe = PathBuf::from("/proc/self/exe");
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let exe = std::env::current_exe().map_err(|e| KohError::failed(format!("no koh: {e}")))?;
     let mut hold = std::process::Command::new(exe);
     hold.arg("hold")

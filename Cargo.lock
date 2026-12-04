@@ -745,7 +745,8 @@ dependencies = [
 [[package]]
 name = "fux"
 version = "0.47.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#71d34774659c3897d4b418fa8b5b4c829a8a9baa"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c8c3bd8310bb210a954b58cd616e6d204b981da7ab55509ce07b6f1eb7cc859"
 dependencies = [
  "fux-vt",
  "fuxix",
@@ -754,12 +755,14 @@ dependencies = [
 [[package]]
 name = "fux-vt"
 version = "0.22.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#71d34774659c3897d4b418fa8b5b4c829a8a9baa"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b27333d0c8931595bbd28cb3137293684ac31e08d250d2e7d7ea5e40096a23fa"
 
 [[package]]
 name = "fuxix"
 version = "0.13.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=vt-next#71d34774659c3897d4b418fa8b5b4c829a8a9baa"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6573134ccab5b238816f4985de4f66f2f731047a645f3958a6379b0cce0f1ed"
 
 [[package]]
 name = "generator"

@@ -38,9 +38,3 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 unreachable = "deny"
-
-# (next: built against fux's vt-next until it is released.)
-[patch.crates-io]
-fux = { git = "https://github.com/gold-silver-copper/fux", branch = "vt-next" }
-fux-vt = { git = "https://github.com/gold-silver-copper/fux", branch = "vt-next" }
-fuxix = { git = "https://github.com/gold-silver-copper/fux", branch = "vt-next" }

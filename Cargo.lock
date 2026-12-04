@@ -744,9 +744,9 @@ dependencies = [
 
 [[package]]
 name = "fux"
-version = "0.47.0"
+version = "0.47.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c8c3bd8310bb210a954b58cd616e6d204b981da7ab55509ce07b6f1eb7cc859"
+checksum = "f456297fb1f8958d1ca4b1dc555ef5bd265f3647604cfe61e610c9be6ca4bf67"
 dependencies = [
  "fux-vt",
  "fuxix",
@@ -760,9 +760,9 @@ checksum = "b27333d0c8931595bbd28cb3137293684ac31e08d250d2e7d7ea5e40096a23fa"
 
 [[package]]
 name = "fuxix"
-version = "0.13.0"
+version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6573134ccab5b238816f4985de4f66f2f731047a645f3958a6379b0cce0f1ed"
+checksum = "106591273bd17de274343e49be2cca7ad35a77027f318ebe1c9997aeafb9eb25"
 
 [[package]]
 name = "generator"
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "koh"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "fux",
  "fux-vt",

@@ -11,7 +11,16 @@ binary, its tests and the fuzz targets share code, and any release may change it
 > period: **v0.4.0–v0.4.3** were tagged during a rapid follow-up series but superseded by **0.4.4**
 > before publishing, and **v0.6.0** (encrypted-at-rest keys, vt100 containment, per-node-id authz) was
 > developed and folded into **0.7.0** rather than released on its own. Published versions:
-> 0.1.0–0.3.2, 0.4.4, 0.5.0, 0.7.0–0.12.0, 0.13.0, 0.14.0, 0.15.0, 0.16.0, 0.17.0, 0.17.1, 0.17.2, 0.18.0, 0.18.1, 0.19.0, 0.19.1, 0.19.2, 0.19.3, 0.19.4, 0.20.0 and 0.21.0 (0.12.1 is tag-only).
+> 0.1.0–0.3.2, 0.4.4, 0.5.0, 0.7.0–0.12.0, 0.13.0, 0.14.0, 0.15.0, 0.16.0, 0.17.0, 0.17.1, 0.17.2, 0.18.0, 0.18.1, 0.19.0, 0.19.1, 0.19.2, 0.19.3, 0.19.4, 0.20.0, 0.21.0 and 0.21.1 (0.12.1 is tag-only).
+
+## [0.21.1] — 2026-12-04
+
+### Fixed
+
+- koh builds and runs on Android (Termux): `cargo install koh` failed there because fuxix (0.13.0) had no
+  constants for Android; koh now needs fuxix 0.13.1. On Android koh takes Linux's paths: the terminal is written
+  without waiting, a session's socket path may have 108 bytes, and a session is held by the running binary.
+  Termux needs `pkg install rust clang` (a dependency of iroh compiles C).
 
 ## [0.21.0] — 2026-12-04
 

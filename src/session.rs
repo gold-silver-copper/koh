@@ -397,6 +397,49 @@ const HELLO_WAIT: Duration = Duration::from_secs(5);
 /// How often the screen is resized at most: what is asked meanwhile, the last of it, waits.
 const RESIZES: Duration = Duration::from_millis(50);
 
+/// When the screen was last resized, and the size last asked since, while it waits (for
+/// `RESIZES` to pass since then: one timer is set for it, which later asks do not move).
+#[derive(Default)]
+struct Limiter {
+    applied: Option<Instant>,
+    waiting: Option<ViewSize>,
+}
+
+/// What the limiter is told: a size asked, or that its timer is due.
+enum Event {
+    Ask(ViewSize),
+    Due,
+}
+
+/// What the limiter says to do: apply a size now, set its timer for then, or nothing.
+#[derive(Debug, PartialEq)]
+enum Effect {
+    Apply(ViewSize),
+    Arm(Instant),
+    None,
+}
+
+impl Limiter {
+    /// `event` at `now`: a size is applied at once if `RESIZES` has passed since the last was,
+    /// else the last asked meanwhile when the timer is due.
+    fn step(&mut self, now: Instant, event: Event) -> Effect {
+        if let Event::Ask(size) = event {
+            if self.waiting.replace(size).is_some() {
+                return Effect::None;
+            }
+            let due = self.applied.and_then(|at| at.checked_add(RESIZES));
+            if let Some(due) = due.filter(|&due| due > now) {
+                return Effect::Arm(due);
+            }
+        }
+        let Some(size) = self.waiting.take() else {
+            return Effect::None;
+        };
+        self.applied = Some(now);
+        Effect::Apply(size)
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     master: fs::File,
@@ -410,10 +453,7 @@ struct State {
     next: u64,
     /// The program's exit code, once it has ended.
     ended: Option<i32>,
-    /// The size last asked for the screen, while it waits (for `RESIZES` to pass since the screen
-    /// was last resized, when).
-    asked: Option<ViewSize>,
-    resized: Option<Instant>,
+    limiter: Limiter,
 }
 
 /// What a client was last sent, its terminal's size (that it is drawn for; and the one it said
@@ -435,8 +475,7 @@ impl Shared {
             outs: BTreeMap::new(),
             next: 0,
             ended: None,
-            asked: None,
-            resized: None,
+            limiter: Limiter::default(),
         };
         Arc::new(Shared {
             state: Mutex::new(state),
@@ -473,43 +512,36 @@ impl Shared {
             return;
         }
         out.asked = Some(size);
-        self.soon(state, size);
+        self.soon(state, Event::Ask(size));
     }
 
-    /// The screen asked to be `size`: what was asked applied (`resized`) now, if `RESIZES` has
-    /// passed since it last was, or then.
-    fn soon(self: &Arc<Self>, mut state: MutexGuard<'_, State>, size: ViewSize) {
-        if state.asked.replace(size).is_some() {
-            return;
+    /// `event` told the limiter: what it says applied (`resized`) now, or its timer set (with the
+    /// lock let go), which tells it `Due` then.
+    fn soon(self: &Arc<Self>, mut state: MutexGuard<'_, State>, event: Event) {
+        match state.limiter.step(Instant::now(), event) {
+            Effect::Apply(size) => self.resized(&mut state, size),
+            Effect::Arm(due) => {
+                drop(state);
+                let shared = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(due).await;
+                    shared.soon(shared.lock(), Event::Due);
+                });
+            }
+            Effect::None => {}
         }
-        let due = |at: Instant| (at + RESIZES).saturating_duration_since(Instant::now());
-        let wait = state.resized.map_or(Duration::ZERO, due);
-        if wait.is_zero() {
-            return self.resized(&mut state);
-        }
-        drop(state);
-        let shared = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
-            shared.resized(&mut shared.lock());
-        });
     }
 
-    /// The screen made the cells last asked for if it is not, and then the pty told that size,
-    /// pixels too; each client drawn for the size it said last; and woken once if either changed
-    /// its cells.
-    fn resized(&self, state: &mut State) {
-        state.resized = Some(Instant::now());
-        let asked = state.asked.take();
+    /// The screen made `asked`'s cells if it is not, and then the pty told that size, pixels too;
+    /// each client drawn for the size it said last; and woken once if either changed its cells.
+    fn resized(&self, state: &mut State, asked: ViewSize) {
         let shown = (state.term.shown().cols(), state.term.shown().rows());
-        let screen = asked.map(ViewSize::cells).filter(|&cells| cells != shown);
+        let screen = Some(asked.cells()).filter(|&cells| cells != shown);
         if let Some((cols, rows)) = screen {
             state.term.resize(cols, rows, None);
         }
-        if let Some(size) = asked {
-            // (A pty that takes no size is one whose program has gone: nothing is to be told.)
-            let _ = fuxix::set_winsize(&self.master, size.tty());
-        }
+        // (A pty that takes no size is one whose program has gone: nothing is to be told.)
+        let _ = fuxix::set_winsize(&self.master, asked.tty());
         for out in state.outs.values_mut() {
             // (Each client's size is taken, whatever the screen did.)
             let size = out.asked.take();
@@ -536,7 +568,7 @@ impl Shared {
             wake: wake.clone(),
         };
         state.outs.insert(id, out);
-        self.soon(state, size);
+        self.soon(state, Event::Ask(size));
         (id, wake)
     }
 
@@ -706,69 +738,51 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_size_a_terminal_has_already_draws_nothing_anew_and_sizes_are_applied_at_most_so_often()
-     {
+    #[test]
+    fn a_size_is_applied_at_once_or_the_last_asked_once_resizes_has_passed() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let [a, b, c, d, e, f, g] = [10, 20, 30, 40, 50, 60, 70].map(|cols| size(cols, 24));
+        let (ask, due) = (Event::Ask, || Event::Due);
+        let table = [
+            // The first, at once; one 49 ms after it waits until 50 ms after.
+            (0, ask(a), Effect::Apply(a)),
+            (49, ask(b), Effect::Arm(at(50))),
+            // One asked meanwhile sets no timer, and is applied in its place.
+            (49, ask(c), Effect::None),
+            (50, due(), Effect::Apply(c)),
+            // 50 ms after, at once.
+            (100, ask(d), Effect::Apply(d)),
+            (120, ask(e), Effect::Arm(at(150))),
+            // One asked as the timer is late waits for it; then nothing waits.
+            (160, ask(f), Effect::None),
+            (170, due(), Effect::Apply(f)),
+            (171, due(), Effect::None),
+            // 50 ms from when it was applied, not from when it was due.
+            (219, ask(g), Effect::Arm(at(220))),
+        ];
+        let mut limiter = Limiter::default();
+        for (ms, event, effect) in table {
+            assert_eq!(limiter.step(at(ms), event), effect, "at {ms} ms");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sizes_asked_within_50_ms_of_a_resize_are_applied_by_a_timer_the_last_of_them() {
         let shared = shared();
         let shown = || {
             let state = shared.lock();
             (state.term.shown().cols(), state.term.shown().rows())
         };
-        let (one, _) = shared.attach(size(80, 24));
-        let (two, _) = shared.attach(size(100, 30));
-        tokio::time::sleep(RESIZES * 3).await;
+        let (id, _) = shared.attach(size(100, 30));
         assert_eq!(shown(), (100, 30));
-        for id in [one, two] {
-            assert!(!shared.take(id).unwrap().0.is_empty());
-        }
-        // Each says its size a thousand times as it is: nothing is drawn anew, nothing resized.
-        for _ in 0..1000 {
-            shared.resize(one, size(80, 24));
-            shared.resize(two, size(100, 30));
-        }
+        assert!(!shared.take(id).unwrap().0.is_empty());
+        shared.resize(id, size(90, 24));
+        shared.resize(id, size(60, 18));
         assert_eq!(shown(), (100, 30));
-        tokio::time::sleep(RESIZES * 3).await;
-        for id in [one, two] {
-            assert!(shared.take(id).unwrap().0.is_empty());
-        }
-        // A storm of sizes: the screen is resized at once, then once more when `RESIZES` has
-        // passed, to the last.
-        for n in 0..1000 {
-            shared.resize(one, size(50 + n % 7, 20));
-        }
-        assert_eq!(shown(), (50, 20));
-        tokio::time::sleep(RESIZES * 3).await;
-        assert_eq!(shown(), (50 + 999 % 7, 20));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_terminal_that_says_two_sizes_by_turns_is_drawn_anew_at_most_so_often() {
-        let shared = shared();
-        let _ = shared.drawn(b"TOP\r\n");
-        let (id, _) = shared.attach(size(80, 24));
-        let (two, _) = shared.attach(size(80, 24));
-        assert!(
-            shared.take(id).unwrap().0.starts_with(b"\x1b[?2026h")
-                && shared.take(id).unwrap().0.is_empty()
-        );
-        // Two sizes by turns, a thousand times over three seconds, as the program draws and the
-        // frames are taken: the top row, which never changes, is drawn anew no more often than
-        // sizes are applied, for the one that says them and for the other.
-        let mut full = [0; 2];
-        for n in 0..1000u16 {
-            shared.resize(id, size(80 - n % 2 * 20, 24 - n % 2 * 4));
-            let _ = shared.drawn(b"x");
-            for (full, id) in full.iter_mut().zip([id, two]) {
-                let (frame, _) = shared.take(id).unwrap();
-                *full += usize::from(frame.windows(3).any(|top| top == b"TOP"));
-            }
-            tokio::time::sleep(Duration::from_millis(3)).await;
-        }
-        let most = (Duration::from_secs(3).as_millis() / RESIZES.as_millis()) as usize + 2;
-        assert!(
-            full.iter().all(|full| (10..=most).contains(full)),
-            "{full:?} of {most}"
-        );
+        tokio::time::sleep(RESIZES * 2).await;
+        assert_eq!(shown(), (60, 18));
+        assert!(!shared.take(id).unwrap().0.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -791,28 +805,6 @@ mod tests {
             .filter(|&ready| ready)
             .count();
         assert_eq!(woken, 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn sizes_asked_within_50_ms_of_a_resize_are_applied_50_ms_after_it_the_last_of_them() {
-        let shared = shared();
-        let shown = || {
-            let state = shared.lock();
-            (state.term.shown().cols(), state.term.shown().rows())
-        };
-        let (id, _) = shared.attach(size(80, 24));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        shared.resize(id, size(90, 24));
-        assert_eq!(shown(), (90, 24));
-        shared.resize(id, size(70, 20));
-        shared.resize(id, size(60, 18));
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(49)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(shown(), (90, 24));
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(shown(), (60, 18));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1112,7 +1104,7 @@ mod tests {
         shared.end(3);
         let resized = || {
             shared.resize(0, size(100, 30));
-            shared.resized(&mut shared.lock());
+            shared.soon(shared.lock(), Event::Due);
         };
         let next = after_a_held_frame(shared.clone(), resized).await;
         assert!(

@@ -448,23 +448,22 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
     let drawn = async {
         let mut piece = vec![0; 8 << 10];
         let mut status = None;
-        let mut reap = async || {
-            if status.is_none() {
-                status = Some(child.wait().await);
-            }
+        let mut reap = async || match status.clone() {
+            Some(end) => end,
+            None => status.insert(reaped(child.wait().await)).clone(),
         };
         loop {
             let next = output.next(reap(), &mut piece).await;
             until = until.or(output.ended().map(|at| at + LAST_SCREEN));
-            let Some(read) = next else { break };
+            let std::ops::ControlFlow::Continue(read) = next else {
+                return next.break_value();
+            };
             let bytes = ViewOutput::Bytes(read);
             let sent = send_msg(send, &bytes, VIEW_FRAME);
             if !sent_by(sent, reap(), &mut until).await {
                 return None;
             }
         }
-        reap().await;
-        status
     };
     // (What is typed, or a size, that the pty does not take is dropped: once the program has
     // ended it takes nothing, and the client is still to be sent the last of it. This ends with
@@ -492,10 +491,10 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
         }
         _ = unread => None,
     };
-    let Some(status) = ended else {
+    let Some((code, why)) = ended else {
         // What was typed is the program's to read before it is hung up: a second for it, while
         // it lives.
-        let slave = output.slave();
+        let slave = output.slave.as_ref();
         let unread = || {
             slave.is_some_and(|slave| {
                 let typed = fuxix::wait([(Some(slave.as_fd()), fuxix::POLLIN)], 0);
@@ -516,7 +515,6 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
     };
     let until = until.unwrap_or_else(|| Instant::now() + LAST_SCREEN);
     // (Why it was not waited on is logged: the terminal's bytes are the program's.)
-    let (code, why) = reaped(status);
     let _ = why.map_or(Ok(()), |why| writeln!(std::io::stderr(), "{why}"));
     let exit = ViewOutput::<&[u8]>::Exit(code);
     let _ = timeout_at(until, send_msg(send, &exit, VIEW_FRAME)).await;
@@ -527,7 +525,7 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
 /// (set here if it ends while this is sent).
 async fn sent_by(
     sent: impl Future<Output = Result<()>>,
-    ended: impl Future<Output = ()>,
+    ended: impl Future,
     until: &mut Option<Instant>,
 ) -> bool {
     let mut sent = pin!(sent);
@@ -536,7 +534,7 @@ async fn sent_by(
         None => tokio::select! {
             biased;
             sent = &mut sent => return sent.is_ok(),
-            () = ended => *until.insert(Instant::now() + LAST_SCREEN),
+            _ = ended => *until.insert(Instant::now() + LAST_SCREEN),
         },
     };
     timeout_at(by, sent).await.is_ok_and(|sent| sent.is_ok())

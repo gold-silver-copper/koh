@@ -34,7 +34,7 @@ use crate::proto::{
     Connect, LAST_SCREEN, MAX_CTRL, Reply, SessionInfo, VIEW_CHUNK, VIEW_FRAME, ViewInput,
     ViewOutput, ViewSize, encode, recv_msg, send_framed, send_msg,
 };
-use crate::pty::{Pty, Start, code_of, spawn_pty};
+use crate::pty::{Pty, Start, reaped, spawn_pty};
 use crate::{Exit, KohError, Result, is_safe_name};
 
 /// What `koh serve` says first on a session's socket. A session answers each with a `Reply`;
@@ -368,14 +368,18 @@ async fn run(listener: UnixListener, path: &Path) -> Result<()> {
         }
     });
     let mut piece = vec![0; 8 << 10];
-    while let Some(read) = output.next(child.wait(), &mut piece).await {
+    let code = loop {
+        let ended = async { reaped(child.wait().await) };
+        let read = match output.next(ended, &mut piece).await {
+            std::ops::ControlFlow::Continue(read) => read,
+            std::ops::ControlFlow::Break((code, _)) => break code,
+        };
         let answer = shared.drawn(read);
         if !answer.is_empty() {
             let _ = answers.try_send(answer);
         }
-    }
+    };
     answerer.abort();
-    let code = child.wait().await.map_or(1, code_of);
     let _ = fs::remove_file(path);
     shared.end(code);
     let _ = stop.send(());

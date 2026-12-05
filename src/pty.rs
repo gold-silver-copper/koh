@@ -479,9 +479,10 @@ mod tests {
             };
             let end_at = below(2000);
             let end = if below(4) == 0 { failed() } else { (1, None) };
-            let (rate, stop) = (below(4096) as usize, below(end_at + 2000));
-            let (closes, lag, piece) = (below(2) == 0, below(1500), 1024 + below(15 << 10));
-            let written = |ms: u64| rate * (ms.min(stop) + 1) as usize;
+            let (rate, stop) = (usize::try_from(below(4096)).unwrap(), below(end_at + 2000));
+            let (closes, lag) = (below(2) == 0, below(1500));
+            let piece = usize::try_from(1024 + below(15 << 10)).unwrap();
+            let written = |ms: u64| rate * usize::try_from(ms.min(stop) + 1).unwrap();
             let (mut phase, mut now, mut waits) = (Phase::Running, 0, 0);
             let (mut read, mut tail, mut late, mut closed) = (0, 0, false, false);
             let got = loop {
@@ -507,9 +508,9 @@ mod tests {
                         now += 1;
                         continue;
                     }
-                    Next::EndOrRead => Event::Read(ready.min(piece as usize)),
-                    Next::ReadBy(_, left) => Event::Read(ready.min(piece as usize).min(left)),
-                    Next::ReadNow(left) => Event::Read(kernel.min(piece as usize).min(left)),
+                    Next::EndOrRead => Event::Read(ready.min(piece)),
+                    Next::ReadBy(_, left) => Event::Read(ready.min(piece).min(left)),
+                    Next::ReadNow(left) => Event::Read(kernel.min(piece).min(left)),
                 };
                 if let Event::Read(n) = event {
                     read += n;

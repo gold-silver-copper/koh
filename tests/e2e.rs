@@ -671,7 +671,7 @@ async fn a_message_with_more_after_it_is_no_message() {
     };
     let mut body = postcard::to_allocvec(&none).unwrap();
     body.push(0);
-    let framed = [&(body.len() as u32).to_be_bytes()[..], &body].concat();
+    let framed = [&u32::try_from(body.len()).unwrap().to_be_bytes()[..], &body].concat();
     koh::proto::send_framed(&mut send, &framed).await.unwrap();
     // The server reads no request in it, and answers none: it closes the connection.
     let answer = recv_msg::<koh::proto::Reply>(&mut recv, MAX_CTRL);
@@ -1216,7 +1216,11 @@ fn what_is_the_users_of_a_terminal_is_as_it_was_after_a_session_whatever_its_pro
 
 /// A session's socket's first word, as `koh serve` says it (`Hello::Frames`, 4, of 80 by 24; 1 is
 /// koh 0.20's `Attach`), and then what is typed, each a frame of the socket's.
-fn attach_and_type(hello: u8, size: (u16, u16), typed: &[u8]) -> Vec<u8> {
+fn attach_and_type(
+    hello: u8,
+    size: (u16, u16),
+    typed: &[u8],
+) -> Result<Vec<u8>, std::num::TryFromIntError> {
     let size = ViewSize {
         cols: size.0,
         rows: size.1,
@@ -1225,8 +1229,9 @@ fn attach_and_type(hello: u8, size: (u16, u16), typed: &[u8]) -> Vec<u8> {
     };
     let hello = [vec![hello], postcard::to_allocvec(&size).unwrap()].concat();
     let typed = postcard::to_allocvec(&ViewInput::Bytes(typed.to_vec())).unwrap();
-    let frame = |body: &[u8]| [&(body.len() as u32).to_be_bytes()[..], body].concat();
-    [frame(&hello), frame(&typed)].concat()
+    let frame =
+        |body: &[u8]| u32::try_from(body.len()).map(|n| [&n.to_be_bytes()[..], body].concat());
+    Ok([frame(&hello)?, frame(&typed)?].concat())
 }
 
 /// The pid of `pid`'s parent.
@@ -1254,7 +1259,7 @@ fn a_session_that_ends_takes_away_its_own_socket_and_no_other() {
     // A client of the session's own that takes nothing: the session's end waits on it.
     let mut stalled = std::os::unix::net::UnixStream::connect(&socket).unwrap();
     stalled
-        .write_all(&attach_and_type(4, (80, 24), b"go\n"))
+        .write_all(&attach_and_type(4, (80, 24), b"go\n").unwrap())
         .unwrap();
     until("the program's end takes the socket away", || {
         !socket.exists()
@@ -1301,14 +1306,14 @@ fn a_client_that_takes_nothing_as_the_program_ends_is_sent_its_last_screen_and_c
     // Attached as koh 0.20 attached: refused, unanswered.
     let mut old = std::os::unix::net::UnixStream::connect(&socket).unwrap();
     // (Its first word only: what was sent and not read would reset the connection.)
-    let hello = attach_and_type(1, (80, 24), b"");
+    let hello = attach_and_type(1, (80, 24), b"").unwrap();
     old.write_all(&hello[..9]).unwrap();
     assert_eq!(read_all(old), b"");
     // Attached by a client that takes nothing for longer after the program's end than a session
     // waited before, and then takes all: it has the last screen, and the program's code.
     let mut stalled = std::os::unix::net::UnixStream::connect(&socket).unwrap();
     stalled
-        .write_all(&attach_and_type(4, (400, 100), b"go\n"))
+        .write_all(&attach_and_type(4, (400, 100), b"go\n").unwrap())
         .unwrap();
     until("the program's end takes the socket away", || {
         !socket.exists()
@@ -2497,8 +2502,9 @@ fn drain(mut from: impl std::io::Read + Send + 'static) -> std::thread::JoinHand
 fn exec_b_simultaneous_four_mib_each_way_no_deadlock() {
     let host = Host::start("exec-b", &[]);
     let n = 4 << 20;
-    let sent_in: Vec<u8> = (0..n).map(|i| ((i * 31 + 17) % 256) as u8).collect();
-    let sent_out: Vec<u8> = (0..n).map(|i| ((i * 131 + 7) % 256) as u8).collect();
+    let byte = |i: u32, times: u32, plus: u32| (i * times + plus).to_le_bytes()[0];
+    let sent_in: Vec<u8> = (0..n).map(|i| byte(i, 31, 17)).collect();
+    let sent_out: Vec<u8> = (0..n).map(|i| byte(i, 131, 7)).collect();
     let (out_file, in_file) = (host.tmp.0.join("out.bin"), host.tmp.0.join("in.bin"));
     fs::write(&out_file, &sent_out).unwrap();
     // The remote writes 4 MiB to stdout before it reads 4 MiB of stdin; the client writes

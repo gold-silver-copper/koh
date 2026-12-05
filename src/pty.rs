@@ -334,7 +334,7 @@ mod tests {
     use tokio::io::ReadBuf;
 
     /// A pty's end, for a test: `bytes` held by the kernel from `at` on, and then nothing,
-    /// ever. Tokio sees `bytes` ready only after `at`, as it sees a pty's late.
+    /// ever. Tokio sees them ready from `at` on too, but a byte a read: so a test sees which ran.
     struct Fake {
         at: Instant,
         bytes: Vec<u8>,
@@ -362,10 +362,10 @@ mod tests {
             buf: &mut ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
             // (Woken by the test's clock, which is the only thing that changes this.)
-            if Instant::now() <= self.at {
+            if Instant::now() < self.at {
                 return Poll::Pending;
             }
-            match self.read_now(buf.initialize_unfilled()) {
+            match self.read_now(buf.initialize_unfilled_to(1)) {
                 Ok(n) => buf.advance(n),
                 Err(_) => return Poll::Pending,
             }
@@ -389,14 +389,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_quiet_pty_is_waited_on_until_its_programs_end_and_a_second_and_what_is_ready_then_read()
      {
-        // A pty that has nothing until the deadline, and then its last word, which tokio does
-        // not yet see: that is read, and then the reading ends, at the deadline, with the end
-        // its program's wait had.
+        // The end and a byte ready at once: the end is seen first, and the byte is the tail's.
         let end = Instant::now();
-        let (at, bytes) = (end + TAIL, b"last".to_vec());
-        let slave = std::fs::File::from(std::os::fd::OwnedFd::from(std::io::pipe().unwrap().1));
-        let mut output = Output::new(Fake { at, bytes }, slave);
+        let slave = || std::fs::File::from(std::os::fd::OwnedFd::from(std::io::pipe().unwrap().1));
         let mut piece = [0; 64];
+        let bytes = b"x".to_vec();
+        let mut output = Output::new(Fake { at: end, bytes }, slave());
+        let next = output.next(async { failed() }, &mut piece).await;
+        assert_eq!(next, ControlFlow::Continue(&b"x"[..]));
+        assert_eq!(output.ended(), Some(end));
+        // A pty that has nothing until the deadline, and then its last word, of which tokio sees
+        // a byte: the deadline is seen first, and all the kernel holds is read; and then the
+        // reading ends, at the deadline, with the end its program's wait had.
+        let (at, bytes) = (end + TAIL, b"last".to_vec());
+        let mut output = Output::new(Fake { at, bytes }, slave());
         let next = output.next(async { failed() }, &mut piece).await;
         assert_eq!(next, ControlFlow::Continue(&b"last"[..]));
         assert!(output.slave.is_none());
@@ -477,7 +483,7 @@ mod tests {
             let (closes, lag, piece) = (below(2) == 0, below(1500), 1024 + below(15 << 10));
             let written = |ms: u64| rate * (ms.min(stop) + 1) as usize;
             let (mut phase, mut now, mut waits) = (Phase::Running, 0, 0);
-            let (mut read, mut tail, mut late) = (0, 0, false);
+            let (mut read, mut tail, mut late, mut closed) = (0, 0, false, false);
             let got = loop {
                 assert!(now < 10_000, "seed {seed}: still reading at {now} ms");
                 let kernel = written(now) - read;
@@ -486,7 +492,7 @@ mod tests {
                 let event = match phase.next() {
                     Next::Done(end) => break end,
                     Next::Wait => {
-                        (now, waits) = (now.max(end_at), waits + 1);
+                        (now, waits, closed) = (now.max(end_at), waits + 1, true);
                         Event::Ended(end.clone())
                     }
                     Next::EndOrRead if now >= end_at => {
@@ -519,7 +525,7 @@ mod tests {
             let capped = tail == TAIL_BYTES;
             let full = capped || read >= written(end_at + 1000);
             assert!(full, "{why}: left bytes held unread");
-            let cases = [closes && stop < end_at, capped, late, end.1.is_some()];
+            let cases = [closed, capped, late, end.1.is_some()];
             for (n, case) in reached.iter_mut().zip(cases) {
                 *n += usize::from(case);
             }

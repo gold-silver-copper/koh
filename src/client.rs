@@ -15,8 +15,8 @@ use std::time::Duration;
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
-use tokio::time::Instant as Timer;
+use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::time::{Instant as Timer, sleep_until};
 
 use crate::keys::{Role, load_or_create_key, resolve_server};
 use crate::net::{
@@ -407,11 +407,16 @@ impl Client {
             create: true,
         };
         use {LinkEffect as Do, LinkEvent as Ev};
-        let mut link = Link(asks.session.is_some(), true, Phase::Attaching(0));
+        let mut link = Link {
+            session: asks.session.is_some(),
+            create,
+            phase: Phase::Attaching(0),
+        };
         let mut effect = Do::Attach { create, again };
         loop {
-            let (t, k) = (&mut told, &mut keys);
-            prepare(&effect, &mut asks.size, console.size(), t);
+            prepare(&effect, &mut asks.size, || console.size(), &mut told);
+            let mut io = (&console.out, &mut console.typed);
+            drive(&mut link, &mut effect, &mut io, &mut told, &mut keys).await;
             let event = match effect {
                 Do::Attach { create, again } => {
                     asks.create = create;
@@ -421,7 +426,7 @@ impl Client {
                             true => self.attach_again(&asks).await,
                         }
                     };
-                    match console.attaching(t, k, link.1, run).await {
+                    match attaching(&mut io, &mut told, &mut keys, link.create, run).await {
                         Err(code) => Ev::Leave(code),
                         Ok(Ok(None)) => Ev::Lost,
                         Ok(Err(e)) => Ev::End(Err(e)),
@@ -429,51 +434,59 @@ impl Client {
                             // (Reads that wait are taken first: koh's key in them still leaves.)
                             if let Do::Show { drop: true } = link.step(Timer::now(), Ev::Attached) {
                                 while let Ok(typed) = console.typed.try_recv() {
-                                    if let Some(c) = k.take(Timer::now(), &typed, false, false) {
+                                    if let Some(c) = keys.take(Timer::now(), &typed, false, false) {
                                         return Ok(c);
                                     }
                                 }
-                                *k = Keys::default();
+                                keys = Keys::default();
                             }
-                            let ev = console.show(&mut tx, &mut rx, k, asks.size).await;
+                            let ev = console.show(&mut tx, &mut rx, &mut keys, asks.size).await;
                             let _ = matches!(ev, Ev::Lost)
                                 .then(|| (tx.reset(0u32.into()), rx.stop(0u32.into())));
                             ev
                         }
                     }
                 }
-                Do::Wait { until: Some(u), .. } => {
-                    let w = console.attaching(t, k, link.1, tokio::time::sleep_until(u));
-                    w.await.map_or_else(Ev::Leave, |()| Ev::Due)
-                }
-                Do::Wait { until: None, .. } => {
-                    let w = console.attaching(t, k, link.1, std::future::ready(()));
-                    w.await.map_or_else(Ev::Leave, |()| Ev::Told)
-                }
                 Do::Finish(res) => return res,
-                Do::Show { .. } | Do::None => return Err(KohError::internal("bad link")),
+                _ => return Err(KohError::internal("bad link")),
             };
             effect = link.step(Timer::now(), event);
         }
     }
 }
 
-fn prepare(eff: &LinkEffect, asks: &mut ViewSize, now: ViewSize, t: &mut Vec<Put>) {
-    match *eff {
-        LinkEffect::Attach { again: false, .. } => *asks = now,
+type Io<'a> = (&'a Sender<Put>, &'a mut Receiver<Vec<u8>>);
+async fn drive(l: &mut Link, e: &mut LinkEffect, io: &mut Io<'_>, t: &mut Vec<Put>, k: &mut Keys) {
+    while let LinkEffect::Wait { until, .. } = *e {
+        let r = match until {
+            Some(u) => attaching(io, t, k, l.create, sleep_until(u)).await,
+            None => attaching(io, t, k, l.create, std::future::ready(())).await,
+        };
+        let done = |_| until.map_or(LinkEvent::Told, |_| LinkEvent::Due);
+        *e = l.step(Timer::now(), r.map_or_else(LinkEvent::Leave, done));
+    }
+}
+
+fn prepare(e: &LinkEffect, to: &mut ViewSize, mut sz: impl FnMut() -> ViewSize, t: &mut Vec<Put>) {
+    match *e {
+        LinkEffect::Attach { again: false, .. } => *to = sz(),
         LinkEffect::Wait { reset, no_link, .. } if reset || no_link => {
             t.extend(reset.then_some(Put::Reset));
-            t.extend(no_link.then(|| Put::NoLink(if reset { now.cols } else { asks.cols }.into())));
-            *asks = now;
+            t.extend(no_link.then(|| Put::NoLink(if reset { sz().cols } else { to.cols }.into())));
+            *to = sz();
         }
         _ => {}
     }
 }
 
-/// Connect, reconnect, and leave-vs-exit policy for `koh connect` `(session, create, phase)`.
-struct Link(bool, bool, Phase);
+/// Connect, reconnect, and leave-vs-exit policy for `koh connect`.
+struct Link {
+    session: bool,
+    create: bool,
+    phase: Phase,
+}
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Attaching(u32),
     Live,
@@ -511,7 +524,7 @@ impl Link {
     fn step(&mut self, now: Timer, event: LinkEvent) -> LinkEffect {
         use {crate::after, LinkEffect as Do, LinkEvent as Ev, Phase as P};
         const LOST: &str = ": it ended meanwhile; its last screen and code did not reach here";
-        let (session, create, again) = (self.0, self.1, true);
+        let (session, create, again) = (self.session, self.create, true);
         let w = |n, until: Option<Timer>, reset| {
             let eff = Do::Wait {
                 until,
@@ -520,10 +533,10 @@ impl Link {
             };
             (P::Waiting(n, until), eff)
         };
-        let (phase, effect) = match (self.2, event) {
+        let (phase, effect) = match (self.phase, event) {
             (P::Done, _) => (P::Done, Do::None),
             (P::Attaching(_), Ev::Attached) => {
-                let drop = !std::mem::replace(&mut self.1, false) && !session;
+                let drop = !std::mem::replace(&mut self.create, false) && !session;
                 (P::Live, Do::Show { drop })
             }
             (P::Attaching(n), Ev::Lost) => w(n.saturating_add(1), None, false),
@@ -540,7 +553,7 @@ impl Link {
             (_, Ev::Leave(code)) => (P::Done, Do::Finish(Ok(code))),
             (phase, _) => (phase, Do::None),
         };
-        self.2 = phase;
+        self.phase = phase;
         effect
     }
 }
@@ -903,36 +916,6 @@ impl Console {
         size(&self.tty)
     }
 
-    /// Waits for `attempt`, the writer handed what it is `told` first; meanwhile what is typed is
-    /// taken (`first`: before a program first runs, when Ctrl-C ends koh too), and koh's own key
-    /// ends it at once with its code, whatever the terminal takes meanwhile. (0 if it is closed.)
-    async fn attaching<T>(
-        &mut self,
-        told: &mut Vec<Put>,
-        keys: &mut Keys,
-        first: bool,
-        attempt: impl Future<Output = T>,
-    ) -> std::result::Result<T, i32> {
-        let Console { typed, out, .. } = self;
-        let attempt = async {
-            for put in told.drain(..) {
-                let _ = out.send(put).await;
-            }
-            attempt.await
-        };
-        tokio::pin!(attempt);
-        loop {
-            tokio::select! {
-                answer = &mut attempt => return Ok(answer),
-                typed = typed.recv() => match typed.map(|typed| keys.take(Timer::now(), &typed, false, first)) {
-                    Some(None) => {}
-                    Some(Some(code)) => return Err(code),
-                    None => return Err(0),
-                }
-            }
-        }
-    }
-
     /// Lets the terminal go: put back (a session's drawing given up for it), what it said of the
     /// link wiped, and then its mode. That is waited for as long as the terminal takes, until koh
     /// is `told` to end: from then on it is given a second (a terminal stopped longer is not).
@@ -966,9 +949,7 @@ impl Console {
         keys: &mut Keys,
         size: ViewSize,
     ) -> LinkEvent {
-        let Console {
-            tty, typed, out, ..
-        } = self;
+        let (tty, typed, out) = (&self.tty, &mut self.typed, &self.out);
         let draws = async {
             loop {
                 match recv_msg::<ViewOutput>(recv, VIEW_FRAME).await {
@@ -1025,6 +1006,33 @@ impl Console {
             code = types => {
                 keys.last(send, recv).await;
                 LinkEvent::Leave(code)
+            }
+        }
+    }
+}
+
+/// Waits for `attempt`, the writer handed what it is `told` first; meanwhile what is typed is
+/// taken (`first`: before a program first runs, when Ctrl-C ends koh too), and koh's own key
+/// ends it at once with its code, whatever the terminal takes meanwhile. (0 if it is closed.)
+async fn attaching<T>(
+    (out, typed): &mut Io<'_>,
+    told: &mut Vec<Put>,
+    keys: &mut Keys,
+    first: bool,
+    attempt: impl Future<Output = T>,
+) -> std::result::Result<T, i32> {
+    let attempt = async {
+        for put in told.drain(..) {
+            let _ = out.send(put).await;
+        }
+        attempt.await
+    };
+    tokio::pin!(attempt);
+    loop {
+        tokio::select! {
+            answer = &mut attempt => return Ok(answer),
+            typed = typed.recv() => if let Some(c) = typed.map_or(Some(0), |t| keys.take(Timer::now(), &t, false, first)) {
+                return Err(c);
             }
         }
     }
@@ -1194,10 +1202,7 @@ impl Keys {
     /// The next message of what was typed: read of the terminal when none waits. What is no
     /// whole key waits for its rest, 10 ms from the last read. Or the code koh ends with: its
     /// own key's, or 0 when the terminal is closed.
-    async fn next(
-        &mut self,
-        typed: &mut mpsc::Receiver<Vec<u8>>,
-    ) -> std::result::Result<Vec<u8>, i32> {
+    async fn next(&mut self, typed: &mut Receiver<Vec<u8>>) -> std::result::Result<Vec<u8>, i32> {
         loop {
             if let Some(message) = self.ready.pop_front() {
                 self.held -= message.len();
@@ -1206,7 +1211,7 @@ impl Keys {
             let due = self.due();
             let ends = tokio::select! {
                 more = typed.recv() => self.take(Timer::now(), &more.ok_or(0)?, false, false),
-                () = async { tokio::time::sleep_until(due.unwrap_or_else(Timer::now)).await }, if due.is_some() => {
+                () = sleep_until(due.unwrap_or_else(Timer::now)), if due.is_some() => {
                     self.take(Timer::now(), &[], true, false)
                 }
             };
@@ -1506,8 +1511,9 @@ mod tests {
         master.write_all(b"\x1d.").unwrap();
         let mut told = vec![Put::Reset, Put::NoLink(80)];
         let mut keys = Keys::default();
-        let attaching =
-            console.attaching(&mut told, &mut keys, false, std::future::pending::<()>());
+        let mut io = (&console.out, &mut console.typed);
+        let pend = std::future::pending::<()>();
+        let attaching = attaching(&mut io, &mut told, &mut keys, false, pend);
         let left = tokio::time::timeout(Duration::from_secs(2), attaching).await;
         assert_eq!(left, Ok(Err(0)));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1685,64 +1691,95 @@ mod tests {
         *s >> 16
     }
 
+    fn mk(session: bool, create: bool, phase: Phase) -> Link {
+        Link {
+            session,
+            create,
+            phase,
+        }
+    }
+
     #[test]
     fn link_table_covers_connect_backoff_create_not_found_and_leave() {
         use {LinkEffect as Do, LinkEvent as Ev};
         let t0 = Timer::now();
         let at = |ms| t0 + Duration::from_millis(ms);
         let nf = || Ev::End(Err(KohError::new(Exit::NOT_FOUND, "s")));
-        let link = |s| Link(s, true, Phase::Attaching(0));
+        let link = |s| mk(s, true, Phase::Attaching(0));
         let ms = |u: Option<Timer>| u.map_or(0, |u| u.duration_since(t0).as_millis());
         let tag = |e: &Do| match e {
-            Do::Attach { create, again } => format!("a({create},{again})"),
-            Do::Show { drop } => format!("s({drop})"),
+            Do::Attach { create, again } => format!("a({},{})", *create as u8, *again as u8),
+            Do::Show { drop } => format!("s({})", *drop as u8),
             Do::Wait {
                 until: u,
                 reset: r,
                 no_link: n,
-            } => format!("w({},{r},{n})", ms(*u)),
+            } => format!("w({},{},{})", ms(*u), *r as u8, *n as u8),
             Do::Finish(Ok(c)) => format!("ok({c})"),
             Do::Finish(Err(e)) => format!("err({},{})", e.code.0, e.message),
             Do::None => "none".into(),
         };
         let put = |p| if let Put::NoLink(w) = p { w } else { 0 };
         let lost = "err(127,s: it ended meanwhile; its last screen and code did not reach here)";
-        let (mut s, mut p, mut t, mut cur) = (link(true), link(false), vec![], ViewSize::default());
-        let (mut sz, create, again) = (cur, true, false);
-        cur.cols = 80;
-        prepare(&Do::Attach { create, again }, &mut sz, cur, &mut t);
-        for (ms, ev, c, want, wp, wc, first) in [
-            (10, Ev::Lost, 20, "w(0,false,true)", &[80][..], 20, true),
-            (100, Ev::Due, 50, "none", &[], 20, true),
-            (410, Ev::Told, 50, "w(610,false,false)", &[], 20, true),
-            (609, Ev::Due, 50, "w(610,false,false)", &[], 20, true),
-            (610, Ev::Due, 50, "a(true,true)", &[], 20, true),
-            (650, Ev::Attached, 80, "s(false)", &[], 20, false),
-            (900, Ev::Lost, 80, "w(0,true,true)", &[0, 80], 80, false),
-            (1200, Ev::Told, 120, "w(1400,false,false)", &[], 80, false),
-            (1400, Ev::Due, 120, "a(false,true)", &[], 80, false),
-            (1800, nf(), 120, lost, &[], 80, false),
+        let (mut s, mut p, mut t, z) = (link(true), link(false), vec![], ViewSize::default());
+        let (mut sz, create, again, vs) = (z, true, false, |cols| ViewSize { cols, ..z });
+        prepare(&Do::Attach { create, again }, &mut sz, || vs(80), &mut t);
+        for (ms, ev, cs, want, wp, wc, first) in [
+            (10, Ev::Lost, &[20][..], "w(0,0,1)", &[80][..], 20, true),
+            (100, Ev::Due, &[], "none", &[], 20, true),
+            (410, Ev::Told, &[], "w(610,0,0)", &[], 20, true),
+            (609, Ev::Due, &[], "w(610,0,0)", &[], 20, true),
+            (610, Ev::Due, &[], "a(1,1)", &[], 20, true),
+            (650, Ev::Attached, &[], "s(0)", &[], 20, false),
+            (900, Ev::Lost, &[80, 120], "w(0,1,1)", &[0, 80], 120, false),
+            (1200, Ev::Told, &[], "w(1400,0,0)", &[], 120, false),
+            (1400, Ev::Due, &[], "a(0,1)", &[], 120, false),
+            (1800, nf(), &[], lost, &[], 120, false),
         ] {
-            let e = s.step(at(ms), ev);
-            cur.cols = c;
-            prepare(&e, &mut sz, cur, &mut t);
-            assert_eq!((tag(&e), sz.cols, s.1), (want.into(), wc, first), "{ms}");
+            let (e, mut it) = (s.step(at(ms), ev), cs.iter().copied());
+            prepare(&e, &mut sz, || vs(it.next().unwrap_or(99)), &mut t);
+            assert_eq!(tag(&e), want, "{ms}");
+            assert_eq!((sz.cols, s.create, it.next()), (wc, first, None), "{ms}");
             assert_eq!(t.drain(..).map(put).collect::<Vec<_>>(), wp, "{ms}");
         }
         for (ms, ev, want) in [
-            (10, Ev::Attached, "s(false)"),
-            (50, Ev::Lost, "w(0,true,true)"),
-            (150, Ev::Told, "w(350,false,false)"),
-            (350, Ev::Due, "a(false,true)"),
-            (400, Ev::Attached, "s(true)"),
+            (10, Ev::Attached, "s(0)"),
+            (50, Ev::Lost, "w(0,1,1)"),
+            (150, Ev::Told, "w(350,0,0)"),
+            (350, Ev::Due, "a(0,1)"),
+            (400, Ev::Attached, "s(1)"),
             (500, Ev::Leave(0), "ok(0)"),
             (510, Ev::End(Ok(7)), "none"),
         ] {
             assert_eq!(tag(&p.step(at(ms), ev)), want, "program at {ms}ms");
         }
-        let leave = Link(true, true, Phase::Waiting(1, None)).step(at(10), Ev::Leave(130));
+        let leave = mk(true, true, Phase::Waiting(1, None)).step(at(10), Ev::Leave(130));
         assert_eq!(tag(&leave), "ok(130)");
         assert_eq!(tag(&link(true).step(at(5), nf())), "err(127,s)");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn link_redials_after_handoff_when_writer_is_blocked() {
+        use {LinkEffect as Do, LinkEvent as Ev};
+        let ((out, mut rx), (_tx, mut typed)) = (mpsc::channel(1), mpsc::channel(1));
+        out.send(Put::Drawn(vec![])).await.unwrap();
+        let (ms, t0, mut keys) = (Duration::from_millis, Timer::now(), Keys::default());
+        let mut link = mk(true, false, Phase::Live);
+        let (mut told, mut eff) = (vec![Put::Reset, Put::NoLink(80)], link.step(t0, Ev::Lost));
+        let drain = tokio::spawn(async move {
+            tokio::time::sleep(ms(400)).await;
+            let _ = (rx.recv().await, rx.recv().await, rx.recv().await);
+        });
+        {
+            let mut io = (&out, &mut typed);
+            let w = drive(&mut link, &mut eff, &mut io, &mut told, &mut keys);
+            tokio::pin!(w);
+            assert!(tokio::time::timeout(ms(599), &mut w).await.is_err());
+            w.await;
+        }
+        assert_eq!(t0.elapsed(), ms(600));
+        assert!(matches!(eff, Do::Attach { create, again } if !create && again));
+        drain.await.unwrap();
     }
 
     #[test]
@@ -1753,7 +1790,7 @@ mod tests {
             let (seed, sess) = (i / 2, i % 2 == 1);
             let mut st = seed ^ 0x9e37_79b9_7f4a_7c15 ^ (sess as u64 * 0x517c_c1b7_2722_0a95);
             let (mut t, mut a, mut p) = (t0, false, Attaching(0));
-            let mut l = Link(sess, true, p);
+            let mut l = mk(sess, true, p);
             for step in 0..64usize {
                 let r = rng(&mut st);
                 t += Duration::from_millis(1 + r % 50);
@@ -1768,7 +1805,7 @@ mod tests {
                     (Waiting(_, None), 2..=8) => Ev::Told,
                     (Waiting(_, _), 0..=8) => Ev::Due,
                     (Live, 6..=7) => Ev::End(Ok((r % 128) as i32)),
-                    _ => Ev::Leave(if l.1 { 130 } else { 0 }),
+                    _ => Ev::Leave(if l.create { 130 } else { 0 }),
                 };
                 let c = format!("seed={seed} session={sess} step={step}");
                 match l.step(t, ev) {
@@ -1802,7 +1839,7 @@ mod tests {
                     }
                     Do::Finish(_) => p = Done,
                 }
-                assert_eq!(l.1, !a, "{c}: create");
+                assert_eq!((l.create, l.phase), (!a, p), "{c}");
             }
         }
     }
@@ -1823,17 +1860,15 @@ mod tests {
                 while p < bytes.len() && end.is_none() {
                     let n = 1 + (rng(&mut st) as usize % (bytes.len() - p));
                     now += Duration::from_millis(rng(&mut st) % 9);
-                    end = k.take(now, &bytes[p..p + n], false, first);
-                    p += n;
+                    (end, p) = (k.take(now, &bytes[p..p + n], false, first), p + n);
                 }
                 let sent: Vec<u8> = k.ready.into_iter().flatten().collect();
                 assert_eq!((sent, end), want[ci], "{s} {ci}");
             }
             let (mut k, due) = (Keys::default(), t0 + Duration::from_millis(10));
-            assert_eq!(k.take(t0, b"\x1b", false, false), None, "{s}");
-            assert_eq!(k.due(), Some(due), "{s}");
-            assert_eq!(k.take(due, &[], true, false), None, "{s}");
-            assert_eq!(k.due(), None, "{s}");
+            let a = (k.take(t0, b"\x1b", false, false), k.due());
+            let b = (k.take(due, &[], true, false), k.due());
+            assert_eq!((a, b), ((None, Some(due)), (None, None)), "{s}");
             let now = due + Duration::from_millis(1 + rng(&mut st) % 40);
             assert_eq!(k.take(now, b"[93;5u\x1b[46u", false, false), Some(0), "{s}");
         }

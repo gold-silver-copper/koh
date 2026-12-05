@@ -2,16 +2,17 @@
 
 use std::fs::File;
 use std::io::Read as _;
+use std::ops::ControlFlow;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::net::unix::pipe;
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 
 use crate::keys::{expand_home, home_dir};
 use crate::proto::{Connect, ViewSize, is_valid_term};
@@ -96,21 +97,77 @@ const TAIL_BYTES: usize = 1 << 20;
 /// late look the same.
 pub(crate) struct Output<R> {
     reads: R,
+    /// The program's end of the pty, kept until its end is seen: a program that closes its own
+    /// does not close the pty, and what it has not read of it can be seen.
+    pub(crate) slave: Option<File>,
     phase: Phase,
 }
 
-/// Where the reading of a pty is.
+/// A program's end, as `reaped` has it from its one wait.
+pub(crate) type End = (i32, Option<String>);
+
+/// Where the reading of a pty is: stepped with what happened and when, it says what is next.
 enum Phase {
-    /// Its program lives. The program's end of the pty is kept meanwhile: a program that closes
-    /// its own does not close the pty, and what it has not read of it can be seen.
-    Running { slave: File },
-    /// Its program's end was seen `at`: `left` more bytes are read at most, as tokio has them
-    /// ready until `due`, then as the kernel has them now (`None`).
-    Draining {
+    /// Its program lives.
+    Running,
+    /// The pty was closed before the program's end was seen: that is waited for.
+    Closed,
+    /// Its program's `end` was seen `at`: `left` more bytes are read at most (none: no more),
+    /// as tokio has them ready until `TAIL` after, then (`late`) as the kernel has them now.
+    Ended {
+        end: End,
         at: Instant,
         left: usize,
-        due: Option<Pin<Box<Sleep>>>,
+        late: bool,
     },
+}
+
+/// The program's end; a read of so many bytes (none: EOF, failed, or it would wait); the timer.
+enum Event {
+    Ended(End),
+    Read(usize),
+    Due,
+}
+
+/// What `Output::next` does next: see the `select!`s there, whose first branch wins a tie.
+#[derive(Debug, PartialEq)]
+enum Next {
+    EndOrRead,
+    Wait,
+    ReadBy(Instant, usize),
+    ReadNow(usize),
+    Done(End),
+}
+
+impl Phase {
+    fn step(&mut self, now: Instant, event: Event) {
+        let ended = |end, left| Phase::Ended {
+            end,
+            at: now,
+            left,
+            late: false,
+        };
+        match (&mut *self, event) {
+            (Phase::Running, Event::Ended(end)) => *self = ended(end, TAIL_BYTES),
+            (Phase::Running, Event::Read(0)) => *self = Phase::Closed,
+            (Phase::Closed, Event::Ended(end)) => *self = ended(end, 0),
+            (Phase::Ended { left, .. }, Event::Read(0)) => *left = 0,
+            (Phase::Ended { left, .. }, Event::Read(n)) => *left = left.saturating_sub(n),
+            (Phase::Ended { at, late, .. }, Event::Due) => *late |= now >= *at + TAIL,
+            // (Bytes read while it runs; and a second end, which changes nothing.)
+            _ => {}
+        }
+    }
+
+    fn next(&self) -> Next {
+        match self {
+            Phase::Running => Next::EndOrRead,
+            Phase::Closed => Next::Wait,
+            Phase::Ended { end, left: 0, .. } => Next::Done(end.clone()),
+            &Phase::Ended { at, left, late, .. } if !late => Next::ReadBy(at + TAIL, left),
+            &Phase::Ended { left, .. } => Next::ReadNow(left),
+        }
+    }
 }
 
 /// A pty's end that is read here: as tokio has it ready, and as the kernel has it now.
@@ -137,70 +194,61 @@ impl Reads for Master {
 
 impl<R: Reads> Output<R> {
     pub(crate) fn new(reads: R, slave: File) -> Self {
-        let phase = Phase::Running { slave };
-        Self { reads, phase }
+        Self {
+            reads,
+            slave: Some(slave),
+            phase: Phase::Running,
+        }
     }
 
     pub(crate) fn ended(&self) -> Option<Instant> {
         match self.phase {
-            Phase::Running { .. } => None,
-            Phase::Draining { at, .. } => Some(at),
+            Phase::Ended { at, .. } => Some(at),
+            Phase::Running | Phase::Closed => None,
         }
     }
 
-    pub(crate) fn slave(&self) -> Option<&File> {
-        match &self.phase {
-            Phase::Running { slave } => Some(slave),
-            Phase::Draining { .. } => None,
-        }
-    }
-
-    /// The next piece of what the program wrote, read into `piece`, `ended` being its end;
-    /// `None` once there is no more.
-    pub(crate) async fn next<'a, T>(
+    /// The next piece of what the program wrote, read into `piece`, `ended` being its end
+    /// (waited for once at most); or its end, once there is no more.
+    pub(crate) async fn next<'a>(
         &mut self,
-        ended: impl Future<Output = T>,
+        ended: impl Future<Output = End>,
         piece: &'a mut [u8],
-    ) -> Option<&'a [u8]> {
+    ) -> ControlFlow<End, &'a [u8]> {
         let mut ended = pin!(ended);
+        let reads = &mut self.reads;
         let n = loop {
-            let Phase::Draining { left, due, .. } = &mut self.phase else {
-                // (Its end first: a program whose output never stops is still seen to end. The
-                // program's end of the pty goes as it is seen.)
-                tokio::select! {
+            let event = match self.phase.next() {
+                Next::Done(end) => return ControlFlow::Break(end),
+                Next::Wait => Event::Ended(ended.as_mut().await),
+                Next::EndOrRead => tokio::select! {
                     biased;
-                    _ = &mut ended => {}
-                    read = self.reads.ready().read(piece) => break read.ok()?,
-                }
-                let at = Instant::now();
-                let due = Some(Box::pin(tokio::time::sleep_until(at + TAIL)));
-                self.phase = Phase::Draining {
-                    at,
-                    left: TAIL_BYTES,
-                    due,
-                };
-                continue;
-            };
-            let room = piece.get_mut(..(*left).min(piece.len()));
-            let room = room.filter(|room| !room.is_empty())?;
-            let read = match due {
-                Some(sleep) => tokio::select! {
-                    biased;
-                    () = sleep.as_mut() => {
-                        *due = None;
-                        continue;
-                    }
-                    read = self.reads.ready().read(room) => read,
+                    end = &mut ended => Event::Ended(end),
+                    read = reads.ready().read(piece) => Event::Read(read.unwrap_or(0)),
                 },
-                // (Past the deadline: what the pty holds now, until a read would wait.)
-                None => self.reads.read_now(room),
+                Next::ReadBy(due, left) => tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(due) => Event::Due,
+                    read = reads.ready().read(room(piece, left)) => Event::Read(read.unwrap_or(0)),
+                },
+                Next::ReadNow(left) => Event::Read(reads.read_now(room(piece, left)).unwrap_or(0)),
             };
-            let n = read.ok()?;
-            *left = left.saturating_sub(n);
-            break n;
+            let n = if let Event::Read(n) = event { n } else { 0 };
+            self.phase.step(Instant::now(), event);
+            // (The program's end of the pty goes as its end is seen.)
+            self.slave
+                .take_if(|_| matches!(self.phase, Phase::Ended { .. }));
+            if n > 0 {
+                break n;
+            }
         };
-        piece.get(..n).filter(|read| !read.is_empty())
+        ControlFlow::Continue(piece.get(..n).unwrap_or_default())
     }
+}
+
+/// The first `left` bytes of `piece`, at most.
+fn room(piece: &mut [u8], left: usize) -> &mut [u8] {
+    piece.get_mut(..left.min(piece.len())).unwrap_or_default()
 }
 
 /// Starts the program on a pty of its own, leading a session whose controlling terminal the
@@ -248,7 +296,7 @@ pub(crate) fn spawn_pty(start: &Start) -> Result<Pty> {
 }
 
 /// An exit status as a code: 128 + N for signal N.
-pub(crate) fn code_of(status: std::process::ExitStatus) -> i32 {
+fn code_of(status: std::process::ExitStatus) -> i32 {
     status
         .code()
         .or_else(|| status.signal().map(|s| 128 + s))
@@ -281,16 +329,15 @@ fn pty_error(e: std::io::Error) -> KohError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
     use std::task::Poll;
     use tokio::io::ReadBuf;
 
     /// A pty's end, for a test: `bytes` held by the kernel from `at` on, and then nothing,
-    /// ever; or, `flood`, always more, never waited for. Tokio sees `bytes` ready only after
-    /// `at`, as it sees a pty's late.
+    /// ever. Tokio sees `bytes` ready only after `at`, as it sees a pty's late.
     struct Fake {
         at: Instant,
         bytes: Vec<u8>,
-        flood: bool,
     }
 
     impl Reads for Fake {
@@ -299,10 +346,6 @@ mod tests {
         }
 
         fn read_now(&mut self, piece: &mut [u8]) -> std::io::Result<usize> {
-            if self.flood {
-                piece.fill(b'y');
-                return Ok(piece.len());
-            }
             if Instant::now() < self.at || self.bytes.is_empty() {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
@@ -319,7 +362,7 @@ mod tests {
             buf: &mut ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
             // (Woken by the test's clock, which is the only thing that changes this.)
-            if !self.flood && Instant::now() <= self.at {
+            if Instant::now() <= self.at {
                 return Poll::Pending;
             }
             match self.read_now(buf.initialize_unfilled()) {
@@ -330,10 +373,8 @@ mod tests {
         }
     }
 
-    fn output(at: Instant, bytes: &[u8], flood: bool) -> Output<Fake> {
-        let bytes = bytes.to_vec();
-        let slave = std::fs::File::from(std::os::fd::OwnedFd::from(std::io::pipe().unwrap().1));
-        Output::new(Fake { at, bytes, flood }, slave)
+    fn failed() -> End {
+        reaped(Err(std::io::Error::other("synthetic wait failure")))
     }
 
     #[test]
@@ -349,26 +390,140 @@ mod tests {
     async fn a_quiet_pty_is_waited_on_until_its_programs_end_and_a_second_and_what_is_ready_then_read()
      {
         // A pty that has nothing until the deadline, and then its last word, which tokio does
-        // not yet see: that is read, and then the reading ends, at the deadline.
+        // not yet see: that is read, and then the reading ends, at the deadline, with the end
+        // its program's wait had.
         let end = Instant::now();
-        let mut output = output(end + TAIL, b"last", false);
+        let (at, bytes) = (end + TAIL, b"last".to_vec());
+        let slave = std::fs::File::from(std::os::fd::OwnedFd::from(std::io::pipe().unwrap().1));
+        let mut output = Output::new(Fake { at, bytes }, slave);
         let mut piece = [0; 64];
-        assert_eq!(output.next(async {}, &mut piece).await, Some(&b"last"[..]));
-        assert_eq!(output.next(async {}, &mut piece).await, None);
+        let next = output.next(async { failed() }, &mut piece).await;
+        assert_eq!(next, ControlFlow::Continue(&b"last"[..]));
+        assert!(output.slave.is_none());
+        let next = output.next(std::future::pending(), &mut piece).await;
+        assert_eq!(next, ControlFlow::Break(failed()));
         assert_eq!(end.elapsed(), TAIL);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_pty_that_is_always_ready_is_read_until_its_programs_end_and_last_bytes_more() {
-        // Its program has ended, and the pty is never without more: its end is still seen, and
-        // the reading ends once `TAIL_BYTES` more were read.
-        let mut output = output(Instant::now(), b"", true);
-        let mut piece = vec![0; 8 << 10];
-        let mut read = 0;
-        while let Some(n) = output.next(async {}, &mut piece).await {
-            read += n.len();
-            assert!(read <= TAIL_BYTES, "read on past the program's end");
+    #[test]
+    fn the_end_is_the_first_wait_and_the_tail_is_read_until_eof_the_cap_or_a_late_read_would_wait()
+    {
+        use Event::{Due, Ended, Read};
+        use Next::{Done, EndOrRead, ReadBy, ReadNow, Wait};
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let (due, all) = (at(1000), TAIL_BYTES);
+        let tables: [Vec<(u64, Event, Next)>; 4] = [
+            // The pty closed first (EOF, EIO): the end is waited for, once, and is the end.
+            vec![
+                (0, Read(5), EndOrRead),
+                (1, Read(0), Wait),
+                (9, Ended((3, None)), Done((3, None))),
+                (10, Ended((0, None)), Done((3, None))),
+            ],
+            // The wait failed first: that is the end, whatever is said after; the tail is read.
+            vec![
+                (0, Ended(failed()), ReadBy(due, all)),
+                (1, Ended((0, None)), ReadBy(due, all)),
+                (2, Read(100), ReadBy(due, all - 100)),
+                (3, Read(0), Done(failed())),
+            ],
+            // The deadline stops the waiting, not the reading: an early timer changes nothing;
+            // after it, what the kernel holds is read until a read would wait.
+            vec![
+                (0, Ended((3, None)), ReadBy(due, all)),
+                (999, Due, ReadBy(due, all)),
+                (1000, Due, ReadNow(all)),
+                (1000, Read(10), ReadNow(all - 10)),
+                (1000, Read(0), Done((3, None))),
+            ],
+            // What is ever ready is read until `TAIL_BYTES` more were.
+            vec![
+                (0, Ended((3, None)), ReadBy(due, all)),
+                (1, Read(all - 1), ReadBy(due, 1)),
+                (2, Read(1), Done((3, None))),
+            ],
+        ];
+        for (table, rows) in tables.into_iter().enumerate() {
+            let mut phase = Phase::Running;
+            for (ms, event, next) in rows {
+                phase.step(at(ms), event);
+                assert_eq!(phase.next(), next, "table {table}, at {ms} ms");
+            }
         }
-        assert_eq!(read, TAIL_BYTES);
+    }
+
+    #[test]
+    fn a_ptys_reading_ends_once_with_its_programs_one_wait_and_reads_the_tail_its_bounds_allow() {
+        // Over many seeds, in ms: a program ends at `end_at` with `end`; `rate` bytes are
+        // written each ms until `stop`, when the pty is closed if `closes`, and tokio sees them
+        // `lag` late. The end is the wait's, waited for once; reading stops by the deadline;
+        // and short of the cap, all written by then is read, ready or not.
+        let t0 = Instant::now();
+        let ms = |at: Instant| u64::try_from((at - t0).as_millis()).unwrap();
+        // (EOF first, capped, late-buffered, failed wait.)
+        let mut reached = [0; 4];
+        for seed in 0..256_u64 {
+            let mut s = seed;
+            let mut below = |n: u64| {
+                s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let z = (s ^ (s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                (z ^ (z >> 31)) % n
+            };
+            let end_at = below(2000);
+            let end = if below(4) == 0 { failed() } else { (1, None) };
+            let (rate, stop) = (below(4096) as usize, below(end_at + 2000));
+            let (closes, lag, piece) = (below(2) == 0, below(1500), 1024 + below(15 << 10));
+            let written = |ms: u64| rate * (ms.min(stop) + 1) as usize;
+            let (mut phase, mut now, mut waits) = (Phase::Running, 0, 0);
+            let (mut read, mut tail, mut late) = (0, 0, false);
+            let got = loop {
+                assert!(now < 10_000, "seed {seed}: still reading at {now} ms");
+                let kernel = written(now) - read;
+                let ready = written(now.saturating_sub(lag)).saturating_sub(read);
+                let eof = closes && now >= stop && kernel == 0;
+                let event = match phase.next() {
+                    Next::Done(end) => break end,
+                    Next::Wait => {
+                        (now, waits) = (now.max(end_at), waits + 1);
+                        Event::Ended(end.clone())
+                    }
+                    Next::EndOrRead if now >= end_at => {
+                        waits += 1;
+                        Event::Ended(end.clone())
+                    }
+                    Next::ReadBy(due, _) if now >= ms(due) => {
+                        late |= kernel > 0;
+                        Event::Due
+                    }
+                    Next::EndOrRead | Next::ReadBy(..) if ready == 0 && !eof => {
+                        now += 1;
+                        continue;
+                    }
+                    Next::EndOrRead => Event::Read(ready.min(piece as usize)),
+                    Next::ReadBy(_, left) => Event::Read(ready.min(piece as usize).min(left)),
+                    Next::ReadNow(left) => Event::Read(kernel.min(piece as usize).min(left)),
+                };
+                if let Event::Read(n) = event {
+                    read += n;
+                    tail += n * usize::from(matches!(phase, Phase::Ended { .. }));
+                }
+                phase.step(t0 + Duration::from_millis(now), event);
+            };
+            let why = format!("seed {seed}: end {got:?} at {now} ms");
+            assert_eq!(got, end, "{why}: the end is not the wait's");
+            assert_eq!(waits, 1, "{why}: the program was not waited for once");
+            assert!(now <= end_at + 1000, "{why}: read past the deadline");
+            assert!(tail <= TAIL_BYTES, "{why}: read past the cap");
+            let capped = tail == TAIL_BYTES;
+            let full = capped || read >= written(end_at + 1000);
+            assert!(full, "{why}: left bytes held unread");
+            let cases = [closes && stop < end_at, capped, late, end.1.is_some()];
+            for (n, case) in reached.iter_mut().zip(cases) {
+                *n += usize::from(case);
+            }
+        }
+        assert!(reached.iter().all(|&n| n > 0), "{reached:?}");
     }
 }

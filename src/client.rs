@@ -1858,7 +1858,7 @@ mod tests {
             for (ci, (bytes, first)) in cases.into_iter().enumerate() {
                 let (mut k, mut now, mut p, mut end) = (Keys::default(), t0, 0, None);
                 while p < bytes.len() && end.is_none() {
-                    let n = 1 + (rng(&mut st) as usize % (bytes.len() - p));
+                    let n = 1 + usize::try_from(rng(&mut st) % (bytes.len() - p) as u64).unwrap();
                     now += Duration::from_millis(rng(&mut st) % 9);
                     (end, p) = (k.take(now, &bytes[p..p + n], false, first), p + n);
                 }

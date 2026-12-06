@@ -13,9 +13,9 @@ categories = ["command-line-utilities", "network-programming"]
 include = ["/src/**", "/README.md", "/COPYING", "/SECURITY.md", "/docs/THREAT_MODEL.md"]
 
 [dependencies]
-fux = { git = "https://github.com/gold-silver-copper/fux", branch = "master" }
-fux-vt = { git = "https://github.com/gold-silver-copper/fux", branch = "master" }
-fuxix = { git = "https://github.com/gold-silver-copper/fux", branch = "master" }
+fux = { git = "https://github.com/gold-silver-copper/fux", branch = "fp/simplify-3" }
+fux-vt = { git = "https://github.com/gold-silver-copper/fux", branch = "fp/simplify-3" }
+fuxix = { git = "https://github.com/gold-silver-copper/fux", branch = "fp/simplify-3" }
 iroh = "=1.3.0"
 postcard = { version = "=1.1.3", default-features = false, features = ["use-std"] }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -55,3 +55,11 @@ needless_collect = "deny"
 inefficient_to_string = "deny"
 implicit_clone = "deny"
 manual_let_else = "deny"
+string_slice = "deny"
+needless_continue = "deny"
+dbg_macro = "deny"
+get_unwrap = "deny"
+mem_forget = "deny"
+unchecked_time_subtraction = "deny"
+manual_is_variant_and = "deny"
+flat_map_option = "deny"

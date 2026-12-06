@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::Read as _;
 use std::ops::ControlFlow;
+use std::os::fd::AsFd as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -99,7 +100,7 @@ pub(crate) struct Output<R> {
     reads: R,
     /// The program's end of the pty, kept until its end is seen: a program that closes its own
     /// does not close the pty, and what it has not read of it can be seen.
-    pub(crate) slave: Option<File>,
+    slave: Option<File>,
     phase: Phase,
 }
 
@@ -201,6 +202,12 @@ impl<R: Reads> Output<R> {
         }
     }
 
+    pub(crate) fn has_unread(&self) -> bool {
+        self.slave.as_ref().is_some_and(|slave| {
+            fuxix::wait([(Some(slave.as_fd()), fuxix::POLLIN)], 0).is_ok_and(|[typed]| typed != 0)
+        })
+    }
+
     pub(crate) fn ended(&self) -> Option<Instant> {
         match self.phase {
             Phase::Ended { at, .. } => Some(at),
@@ -258,14 +265,10 @@ pub(crate) fn spawn_pty(start: &Start) -> Result<Pty> {
     let (master, slave) = fuxix::pty(start.size.tty()).map_err(pty_error)?;
     // (The pty's end here is read and written as it is ready, as a pipe's is: tokio's two ends
     // of one take any descriptor that does not wait.)
-    let reads = master
-        .try_clone()
-        .and_then(pipe::Receiver::from_file_unchecked);
-    let writes = master
-        .try_clone()
-        .and_then(pipe::Sender::from_file_unchecked);
-    let (reads, writes) = (reads.map_err(pty_error)?, writes.map_err(pty_error)?);
-    let now = master.try_clone().map_err(pty_error)?;
+    let dup = || master.try_clone().map_err(pty_error);
+    let reads = pipe::Receiver::from_file_unchecked(dup()?).map_err(pty_error)?;
+    let writes = pipe::Sender::from_file_unchecked(dup()?).map_err(pty_error)?;
+    let now = dup()?;
     let end = || slave.try_clone().map(Stdio::from).map_err(pty_error);
     let mut program = std::process::Command::new(prog);
     program

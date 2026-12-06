@@ -4,7 +4,6 @@
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
-use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Stdio;
@@ -34,9 +33,6 @@ pub struct ServeOptions {
     pub allow: Vec<EndpointId>,
     pub shell: Option<String>,
     pub disable_relay: bool,
-    /// An endpoint that is there, of the server's key, in place of one bound here: a test's,
-    /// on a link of its own. `koh serve` gives none.
-    pub endpoint: Option<iroh::Endpoint>,
     pub quiet: bool,
     /// Most connections held at once, each counted from when the server takes it up, before it
     /// proves a key.
@@ -69,7 +65,6 @@ impl Default for ServeOptions {
             allow: Vec::new(),
             shell: None,
             disable_relay: false,
-            endpoint: None,
             quiet: false,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             proof_timeout: Duration::from_secs(10),
@@ -125,15 +120,12 @@ pub async fn start_server(opts: ServeOptions) -> Result<RunningServer> {
     let secret = load_or_create_key(Role::Server, opts.key_file.as_deref())?;
     let serving = hold_for_serving(opts.key_file.as_deref())?;
     let endpoint_id = secret.public();
-    let endpoint = match opts.endpoint {
-        Some(endpoint) => endpoint,
-        None => bind_server(secret, opts.direct, opts.disable_relay).await?,
-    };
+    let endpoint = bind_server(secret, opts.direct, opts.disable_relay).await?;
     let direct_addr = endpoint.bound_sockets().into_iter().next();
 
     let shell = opts
         .shell
-        .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+        .or_else(|| crate::env_var("SHELL"))
         .unwrap_or_else(|| "/bin/sh".to_string());
 
     let state = Arc::new(ServerState {
@@ -254,12 +246,9 @@ async fn handle_connection(conn: Connection, state: Arc<ServerState>, prove_by: 
         let st = state.clone();
         let proven = proven.clone();
         requests.spawn(async move {
-            let client_id = match verify_client(&conn_clone, &mut recv).await {
-                Ok(id) => id,
-                Err(_) => {
-                    close_with(&conn_clone, CloseCode::Refused);
-                    return;
-                }
+            let Ok(client_id) = verify_client(&conn_clone, &mut recv).await else {
+                close_with(&conn_clone, CloseCode::Refused);
+                return;
             };
             if let Err(err) = st.authorize(client_id) {
                 let _ = send_msg(&mut send, &Reply::from_err(&err), MAX_CTRL).await;
@@ -268,12 +257,9 @@ async fn handle_connection(conn: Connection, state: Arc<ServerState>, prove_by: 
                 return;
             }
             proven.store(true, Ordering::Relaxed);
-            let req: Request = match recv_msg(&mut recv, MAX_CTRL).await {
-                Ok(r) => r,
-                Err(_) => {
-                    close_with(&conn_clone, CloseCode::Protocol);
-                    return;
-                }
+            let Ok(req) = recv_msg::<Request>(&mut recv, MAX_CTRL).await else {
+                close_with(&conn_clone, CloseCode::Protocol);
+                return;
             };
             if let Err(err) = dispatch(req, &st, &mut send, recv).await {
                 let _ = send_msg(&mut send, &Reply::from_err(&err), MAX_CTRL).await;
@@ -301,17 +287,14 @@ async fn dispatch(
             Some(name) => session::connect(&name, asked, &state.shell, send, recv).await,
             None => handle_connect(Start::of(asked, &state.shell)?, send, recv).await,
         },
-        Request::Sessions => {
-            let list = session::list().await?;
-            send_msg(send, &Reply::Ok, MAX_CTRL).await?;
-            send_msg(send, &list, MAX_CTRL).await
-        }
-        Request::Output { session } => {
-            let screen = session::screen(&session).await?;
-            send_msg(send, &Reply::Ok, MAX_CTRL).await?;
-            send_msg(send, &screen, MAX_CTRL).await
-        }
+        Request::Sessions => reply_ok(send, &session::list().await?).await,
+        Request::Output { session } => reply_ok(send, &session::screen(&session).await?).await,
     }
+}
+
+async fn reply_ok<T: serde::Serialize>(send: &mut SendStream, body: &T) -> Result<()> {
+    send_msg(send, &Reply::Ok, MAX_CTRL).await?;
+    send_msg(send, body, MAX_CTRL).await
 }
 
 /// Raw non-PTY exec: separate stdout/stderr, raw stdin, and group hangup whenever the client goes.
@@ -484,15 +467,8 @@ async fn handle_connect(start: Start, send: &mut SendStream, mut recv: RecvStrea
     let Some((code, why)) = ended else {
         // What was typed is the program's to read before it is hung up: a second for it, while
         // it lives.
-        let slave = output.slave.as_ref();
-        let unread = || {
-            slave.is_some_and(|slave| {
-                let typed = fuxix::wait([(Some(slave.as_fd()), fuxix::POLLIN)], 0);
-                typed.is_ok_and(|[typed]| typed != 0)
-            })
-        };
         let read = async {
-            while matches!(child.try_wait(), Ok(None)) && unread() {
+            while matches!(child.try_wait(), Ok(None)) && output.has_unread() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };

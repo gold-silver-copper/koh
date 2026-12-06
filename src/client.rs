@@ -448,7 +448,9 @@ impl Client {
                     }
                 }
                 Do::Finish(res) => return res,
-                _ => return Err(KohError::internal("bad link")),
+                Do::Announce(_) | Do::Sleep(_) | Do::Show { .. } | Do::None => {
+                    return Err(KohError::internal("bad link"));
+                }
             };
             effect = link.step(Timer::now(), event);
         }
@@ -457,25 +459,35 @@ impl Client {
 
 type Io<'a> = (&'a Sender<Put>, &'a mut Receiver<Vec<u8>>);
 async fn drive(l: &mut Link, e: &mut LinkEffect, io: &mut Io<'_>, t: &mut Vec<Put>, k: &mut Keys) {
-    while let LinkEffect::Wait { until, .. } = *e {
-        let r = match until {
-            Some(u) => attaching(io, t, k, l.create, sleep_until(u)).await,
-            None => attaching(io, t, k, l.create, std::future::ready(())).await,
+    use {LinkEffect as Do, LinkEvent as Ev};
+    loop {
+        let ev = match *e {
+            Do::Announce(_) => attaching(io, t, k, l.create, std::future::ready(()))
+                .await
+                .map(|()| Ev::Told),
+            Do::Sleep(u) => attaching(io, t, k, l.create, sleep_until(u))
+                .await
+                .map(|()| Ev::Due),
+            Do::Attach { .. } | Do::Show { .. } | Do::Finish(_) | Do::None => break,
         };
-        let done = |_| until.map_or(LinkEvent::Told, |_| LinkEvent::Due);
-        *e = l.step(Timer::now(), r.map_or_else(LinkEvent::Leave, done));
+        *e = l.step(Timer::now(), ev.unwrap_or_else(Ev::Leave));
     }
 }
 
 fn prepare(e: &LinkEffect, to: &mut ViewSize, mut sz: impl FnMut() -> ViewSize, t: &mut Vec<Put>) {
+    use LinkEffect as Do;
     match *e {
-        LinkEffect::Attach { again: false, .. } => *to = sz(),
-        LinkEffect::Wait { reset, no_link, .. } if reset || no_link => {
+        Do::Attach { again: false, .. } => *to = sz(),
+        Do::Announce(reset) => {
             t.extend(reset.then_some(Put::Reset));
-            t.extend(no_link.then(|| Put::NoLink(if reset { sz().cols } else { to.cols }.into())));
+            t.push(Put::NoLink(if reset { sz().cols } else { to.cols }.into()));
             *to = sz();
         }
-        _ => {}
+        Do::Attach { again: true, .. }
+        | Do::Show { .. }
+        | Do::Sleep(_)
+        | Do::Finish(_)
+        | Do::None => {}
     }
 }
 
@@ -490,7 +502,8 @@ struct Link {
 enum Phase {
     Attaching(u32),
     Live,
-    Waiting(u32, Option<Timer>),
+    Announcing(u32),
+    Sleeping(u32, Timer),
     Done,
 }
 
@@ -511,11 +524,9 @@ enum LinkEffect {
     Show {
         drop: bool,
     },
-    Wait {
-        until: Option<Timer>,
-        reset: bool,
-        no_link: bool,
-    },
+    /// Tell the terminal there is no link; `true` resets what a live link left first.
+    Announce(bool),
+    Sleep(Timer),
     Finish(Result<i32>),
     None,
 }
@@ -525,30 +536,28 @@ impl Link {
         use {crate::after, LinkEffect as Do, LinkEvent as Ev, Phase as P};
         const LOST: &str = ": it ended meanwhile; its last screen and code did not reach here";
         let (session, create, again) = (self.session, self.create, true);
-        let w = |n, until: Option<Timer>, reset| {
-            let eff = Do::Wait {
-                until,
-                reset,
-                no_link: until.is_none(),
-            };
-            (P::Waiting(n, until), eff)
-        };
         let (phase, effect) = match (self.phase, event) {
             (P::Done, _) => (P::Done, Do::None),
             (P::Attaching(_), Ev::Attached) => {
                 let drop = !std::mem::replace(&mut self.create, false) && !session;
                 (P::Live, Do::Show { drop })
             }
-            (P::Attaching(n), Ev::Lost) => w(n.saturating_add(1), None, false),
+            (P::Attaching(n), Ev::Lost) => {
+                (P::Announcing(n.saturating_add(1)), Do::Announce(false))
+            }
             (P::Attaching(_), Ev::End(Err(mut e))) => {
-                let _ = (e.code == Exit::NOT_FOUND && !create && session)
-                    .then(|| e.message.push_str(LOST));
+                if e.code == Exit::NOT_FOUND && !create && session {
+                    e.message.push_str(LOST);
+                }
                 (P::Done, Do::Finish(Err(e)))
             }
-            (P::Waiting(n, None), Ev::Told) => w(n, Some(after(now, reconnect_delay(n))), false),
-            (P::Waiting(n, Some(u)), Ev::Due) if now < u => w(n, Some(u), false),
-            (P::Waiting(n, Some(_)), Ev::Due) => (P::Attaching(n), Do::Attach { create, again }),
-            (P::Live, Ev::Lost) => w(1, None, true),
+            (P::Announcing(n), Ev::Told) => {
+                let u = after(now, reconnect_delay(n));
+                (P::Sleeping(n, u), Do::Sleep(u))
+            }
+            (P::Sleeping(n, u), Ev::Due) if now < u => (P::Sleeping(n, u), Do::Sleep(u)),
+            (P::Sleeping(n, _), Ev::Due) => (P::Attaching(n), Do::Attach { create, again }),
+            (P::Live, Ev::Lost) => (P::Announcing(1), Do::Announce(true)),
             (P::Live, Ev::End(res)) => (P::Done, Do::Finish(res)),
             (_, Ev::Leave(code)) => (P::Done, Do::Finish(Ok(code))),
             (phase, _) => (phase, Do::None),
@@ -1058,26 +1067,28 @@ fn size(tty: &File) -> ViewSize {
 /// is one Ctrl-] typed, and any other key after Ctrl-] is typed after it. What a terminal marks
 /// as pasted is text, and no key. Before a program first runs Ctrl-C ends koh too. Nothing else
 /// is looked for in what is typed: every other byte is the program's, as it came.
+/// What `Keys` is mid-way through: a normal stream, a bracketed paste, a held `Ctrl-]`,
+/// or a bare Escape taken at 10 ms that a slow path may have cut from `Ctrl-]` or `.`.
+#[derive(Default)]
+enum KeyMode {
+    #[default]
+    Normal,
+    Pasting,
+    Prefix(Vec<u8>),
+    CutEsc(bool),
+}
+
 #[derive(Default)]
 struct Keys {
     /// What was read and is no whole key yet: the start of an escape sequence, of a character
     /// of several bytes, or of the mark that ends a paste.
     raw: Vec<u8>,
-    /// What is to be sent, in messages: `held` bytes of it, `MAX_HELD` at most.
+    /// What is to be sent, in messages (`MAX_HELD` bytes at most).
     ready: VecDeque<Vec<u8>>,
-    held: usize,
     /// When the terminal was last read, and whether what it left unfinished was taken as it
     /// stands since: an Escape that nothing follows is a key.
     last: Option<Timer>,
-    /// Ctrl-] was typed, as these bytes, and the next key says what it meant. Behind it, in
-    /// their order, what came since that is no key going down (4 KiB at most).
-    prefix: Option<Vec<u8>>,
-    /// The 10 ms took an Escape by itself as the key, and typed it; and whether Ctrl-] waited
-    /// before it. If the next read shows a slow path had cut koh's own key after its first
-    /// byte, it is koh's key all the same.
-    cut: Option<bool>,
-    /// In a paste the terminal marks, up to the mark of its end.
-    pasting: bool,
+    mode: KeyMode,
 }
 
 impl Keys {
@@ -1089,31 +1100,36 @@ impl Keys {
         let mut at = 0;
         if !typed.is_empty() {
             self.last = Some(now);
-            if let Some(held) = self.cut.take().filter(|_| self.raw.is_empty()) {
-                let whole = [b"\x1b", typed].concat();
-                match (held, fux::key(&whole, false)) {
-                    (true, Some((_, name, true))) if name == "dot" => return Some(0),
-                    (false, Some((length, name, true))) if name == "C-]" => {
-                        self.prefix = whole.get(1..length).map(<[u8]>::to_vec);
-                        at = length - 1;
+            if let KeyMode::CutEsc(after_prefix) = self.mode {
+                self.mode = KeyMode::Normal;
+                if self.raw.is_empty() {
+                    let whole = [b"\x1b", typed].concat();
+                    match (after_prefix, fux::key(&whole, false)) {
+                        (true, Some((_, name, true))) if name == "dot" => return Some(0),
+                        (false, Some((n, name, true))) if name == "C-]" => {
+                            self.mode =
+                                KeyMode::Prefix(whole.get(1..n).unwrap_or_default().to_vec());
+                            at = n - 1;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
         let raw = after(&mut self.raw, typed);
         while let Some(rest) = raw.get(at..).filter(|rest| !rest.is_empty()) {
-            if self.pasting {
+            if matches!(self.mode, KeyMode::Pasting) {
                 let end = rest.windows(END.len()).position(|mark| mark == END);
                 // (The start of the mark at the very end waits for the rest of it.)
                 let begun = |n: &usize| END.get(..*n).is_some_and(|start| rest.ends_with(start));
                 let begun = (1..END.len()).rev().find(begun).unwrap_or(0);
                 let text = end.map_or(rest.len() - begun, |end| end + END.len());
                 self.send(rest.get(..text).unwrap_or_default());
-                (self.pasting, at) = (end.is_none(), at + text);
+                at += text;
                 if end.is_none() {
                     break;
                 }
+                self.mode = KeyMode::Normal;
                 continue;
             }
             // (A sequence that a byte of no sequence breaks, a control among its numbers, is
@@ -1131,31 +1147,38 @@ impl Keys {
             };
             let key = rest.get(..length).unwrap_or_default();
             at += length;
+            let held = match std::mem::take(&mut self.mode) {
+                KeyMode::Prefix(held) => Some(held),
+                KeyMode::Normal | KeyMode::Pasting | KeyMode::CutEsc(_) => None,
+            };
             // (A key let go, Ctrl by itself, the mouse and the window's focus are the program's
             // to hear of, and no key that follows another: behind a Ctrl-] that waits they
             // wait too, for a key let go before it went down is none to a viewer.)
             if !down {
-                let room = |held: &&mut Vec<u8>| held.len() + key.len() <= 4096;
-                match self.prefix.as_mut().filter(room) {
-                    Some(held) => held.extend_from_slice(key),
-                    None => {
-                        let held = self.prefix.take().unwrap_or_default();
-                        self.send(&[held.as_slice(), key].concat());
+                match held {
+                    Some(mut h) if h.len() + key.len() <= 4096 => {
+                        h.extend_from_slice(key);
+                        self.mode = KeyMode::Prefix(h);
                     }
+                    Some(h) => self.send(&[h.as_slice(), key].concat()),
+                    None => self.send(key),
                 }
                 continue;
             }
-            let held = self.prefix.take();
-            self.cut = (whole && key == b"\x1b").then_some(held.is_some());
+            let after_prefix = held.is_some();
             match (held, name.as_str()) {
-                (None, "C-]") => self.prefix = Some(key.to_vec()),
+                (None, "C-]") => self.mode = KeyMode::Prefix(key.to_vec()),
                 (Some(_), "dot") => return Some(0),
                 (Some(held), "C-]") => self.send(&held),
                 (Some(held), _) => self.send(&[held.as_slice(), key].concat()),
                 (None, "C-c") if first => return Some(130),
                 (None, _) => self.send(key),
             }
-            self.pasting = name == "paste-start";
+            if whole && key == b"\x1b" {
+                self.mode = KeyMode::CutEsc(after_prefix);
+            } else if name == "paste-start" {
+                self.mode = KeyMode::Pasting;
+            }
         }
         self.raw = raw.get(at..).unwrap_or_default().to_vec();
         self.last = self.last.filter(|_| !whole && !self.raw.is_empty());
@@ -1169,10 +1192,9 @@ impl Keys {
     /// Adds to what is to be sent: to the last message while it has room, and nothing past
     /// `MAX_HELD` (what is typed beyond that while there is no link is lost).
     fn send(&mut self, bytes: &[u8]) {
-        if self.held + bytes.len() > MAX_HELD {
+        if self.ready.iter().map(Vec::len).sum::<usize>() + bytes.len() > MAX_HELD {
             return;
         }
-        self.held += bytes.len();
         for piece in bytes.chunks(VIEW_CHUNK) {
             match self.ready.back_mut() {
                 Some(last) if last.len() + piece.len() <= VIEW_CHUNK => last.extend(piece),
@@ -1205,7 +1227,6 @@ impl Keys {
     async fn next(&mut self, typed: &mut Receiver<Vec<u8>>) -> std::result::Result<Vec<u8>, i32> {
         loop {
             if let Some(message) = self.ready.pop_front() {
-                self.held -= message.len();
                 return Ok(message);
             }
             let due = self.due();
@@ -1533,7 +1554,6 @@ mod tests {
             .into_iter()
             .flatten()
             .collect();
-        keys.held = 0;
         (sent, ends)
     }
 
@@ -1674,10 +1694,10 @@ mod tests {
         for _ in 0..40 {
             assert_eq!(keys.take(Timer::now(), &[b'a'; 4096], false, false), None);
         }
-        assert_eq!(keys.held, MAX_HELD);
+        assert_eq!(keys.ready.iter().map(Vec::len).sum::<usize>(), MAX_HELD);
         let piece = keys.next(&mut reads).await.unwrap();
         assert!(piece.len() == VIEW_CHUNK && send_fits(&piece));
-        (keys.ready, keys.held) = (VecDeque::new(), 0);
+        keys.ready.clear();
         drop(terminal);
         assert_eq!(keys.next(&mut reads).await, Err(0));
     }
@@ -1706,15 +1726,12 @@ mod tests {
         let at = |ms| t0 + Duration::from_millis(ms);
         let nf = || Ev::End(Err(KohError::new(Exit::NOT_FOUND, "s")));
         let link = |s| mk(s, true, Phase::Attaching(0));
-        let ms = |u: Option<Timer>| u.map_or(0, |u| u.duration_since(t0).as_millis());
+        let ms = |u: Timer| u.duration_since(t0).as_millis();
         let tag = |e: &Do| match e {
             Do::Attach { create, again } => format!("a({},{})", *create as u8, *again as u8),
             Do::Show { drop } => format!("s({})", *drop as u8),
-            Do::Wait {
-                until: u,
-                reset: r,
-                no_link: n,
-            } => format!("w({},{},{})", ms(*u), *r as u8, *n as u8),
+            Do::Announce(reset) => format!("w(0,{},1)", *reset as u8),
+            Do::Sleep(u) => format!("w({},0,0)", ms(*u)),
             Do::Finish(Ok(c)) => format!("ok({c})"),
             Do::Finish(Err(e)) => format!("err({},{})", e.code.0, e.message),
             Do::None => "none".into(),
@@ -1753,7 +1770,7 @@ mod tests {
         ] {
             assert_eq!(tag(&p.step(at(ms), ev)), want, "program at {ms}ms");
         }
-        let leave = mk(true, true, Phase::Waiting(1, None)).step(at(10), Ev::Leave(130));
+        let leave = mk(true, true, Phase::Announcing(1)).step(at(10), Ev::Leave(130));
         assert_eq!(tag(&leave), "ok(130)");
         assert_eq!(tag(&link(true).step(at(5), nf())), "err(127,s)");
     }
@@ -1794,7 +1811,7 @@ mod tests {
             for step in 0..64usize {
                 let r = rng(&mut st);
                 t += Duration::from_millis(1 + r % 50);
-                if let (Waiting(_, Some(u)), 2..=8) = (p, r % 10) {
+                if let (Sleeping(_, u), 2..=8) = (p, r % 10) {
                     t = u + Duration::from_millis(r % 20);
                 }
                 let ev = match (p, r % 10) {
@@ -1802,35 +1819,34 @@ mod tests {
                     (Attaching(_), 4..=6) => Ev::Attached,
                     (Attaching(_), 7) => Ev::End(Err(KohError::new(Exit::NOT_FOUND, "g"))),
                     (Attaching(_), 8) => Ev::End(Err(KohError::new(Exit::REFUSED, "r"))),
-                    (Waiting(_, None), 2..=8) => Ev::Told,
-                    (Waiting(_, _), 0..=8) => Ev::Due,
+                    (Announcing(_), 2..=8) => Ev::Told,
+                    (Announcing(_) | Sleeping(_, _), 0..=8) => Ev::Due,
                     (Live, 6..=7) => Ev::End(Ok((r % 128) as i32)),
                     _ => Ev::Leave(if l.create { 130 } else { 0 }),
                 };
                 let c = format!("seed={seed} session={sess} step={step}");
                 match l.step(t, ev) {
-                    Do::None => assert!(matches!(p, Done | Waiting(_, None)), "{c}"),
+                    Do::None => assert!(matches!(p, Done | Announcing(_)), "{c}"),
                     Do::Attach { create, again } => match p {
-                        Waiting(n, Some(u)) if again && t >= u && create == !a => p = Attaching(n),
+                        Sleeping(n, u) if again && t >= u && create == !a => p = Attaching(n),
                         _ => panic!("{c}: attach"),
                     },
                     Do::Show { drop } => {
                         assert!(matches!(p, Attaching(_)) && drop == (!sess && a), "{c}");
                         (a, p) = (true, Live);
                     }
-                    Do::Wait {
-                        until: u,
-                        reset: r,
-                        no_link: n,
-                    } => match (p, u, r, n) {
-                        (Attaching(k), None, false, true) => p = Waiting(k + 1, None),
-                        (Live, None, true, true) => p = Waiting(1, None),
-                        (Waiting(k, None), Some(u), false, false) => {
+                    Do::Announce(reset) => match (p, reset) {
+                        (Attaching(k), false) => p = Announcing(k + 1),
+                        (Live, true) => p = Announcing(1),
+                        _ => panic!("{c}: announce"),
+                    },
+                    Do::Sleep(u) => match p {
+                        Announcing(k) => {
                             assert_eq!(u, crate::after(t, reconnect_delay(k)), "{c}");
-                            p = Waiting(k, Some(u));
+                            p = Sleeping(k, u);
                         }
-                        (Waiting(_, Some(q)), Some(u), false, false) if t < q && u == q => {}
-                        _ => panic!("{c}: wait"),
+                        Sleeping(_, q) if t < q && u == q => {}
+                        _ => panic!("{c}: sleep"),
                     },
                     Do::Finish(Err(e)) if e.code == Exit::NOT_FOUND => {
                         assert!(matches!(p, Attaching(_)), "{c}");

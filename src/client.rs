@@ -1057,16 +1057,6 @@ fn size(tty: &File) -> ViewSize {
     }
 }
 
-/// What was typed and is not sent, read a key at a time as fux's viewer reads one, so that
-/// koh's own key is known in whatever form the terminal sends it, and a message has whole keys:
-/// an arrow key or a character that came in two reads is sent in one piece. A byte is in a
-/// message once, and a message that was handed to a stream is never sent again: what is typed
-/// may be lost with a link, and is never typed twice.
-///
-/// koh has one key, as ssh has: `Ctrl-] .` leaves, with a link or without one. `Ctrl-] Ctrl-]`
-/// is one Ctrl-] typed, and any other key after Ctrl-] is typed after it. What a terminal marks
-/// as pasted is text, and no key. Before a program first runs Ctrl-C ends koh too. Nothing else
-/// is looked for in what is typed: every other byte is the program's, as it came.
 /// What `Keys` is mid-way through: a normal stream, a bracketed paste, a held `Ctrl-]`,
 /// or a bare Escape taken at 10 ms that a slow path may have cut from `Ctrl-]` or `.`.
 #[derive(Default)]
@@ -1078,6 +1068,16 @@ enum KeyMode {
     CutEsc(bool),
 }
 
+/// What was typed and is not sent, read a key at a time as fux's viewer reads one, so that
+/// koh's own key is known in whatever form the terminal sends it, and a message has whole keys:
+/// an arrow key or a character that came in two reads is sent in one piece. A byte is in a
+/// message once, and a message that was handed to a stream is never sent again: what is typed
+/// may be lost with a link, and is never typed twice.
+///
+/// koh has one key, as ssh has: `Ctrl-] .` leaves, with a link or without one. `Ctrl-] Ctrl-]`
+/// is one Ctrl-] typed, and any other key after Ctrl-] is typed after it. What a terminal marks
+/// as pasted is text, and no key. Before a program first runs Ctrl-C ends koh too. Nothing else
+/// is looked for in what is typed: every other byte is the program's, as it came.
 #[derive(Default)]
 struct Keys {
     /// What was read and is no whole key yet: the start of an escape sequence, of a character
@@ -1730,8 +1730,8 @@ mod tests {
         let tag = |e: &Do| match e {
             Do::Attach { create, again } => format!("a({},{})", *create as u8, *again as u8),
             Do::Show { drop } => format!("s({})", *drop as u8),
-            Do::Announce(reset) => format!("w(0,{},1)", *reset as u8),
-            Do::Sleep(u) => format!("w({},0,0)", ms(*u)),
+            Do::Announce(reset) => format!("ann({})", *reset as u8),
+            Do::Sleep(u) => format!("sleep({})", ms(*u)),
             Do::Finish(Ok(c)) => format!("ok({c})"),
             Do::Finish(Err(e)) => format!("err({},{})", e.code.0, e.message),
             Do::None => "none".into(),
@@ -1742,14 +1742,14 @@ mod tests {
         let (mut sz, create, again, vs) = (z, true, false, |cols| ViewSize { cols, ..z });
         prepare(&Do::Attach { create, again }, &mut sz, || vs(80), &mut t);
         for (ms, ev, cs, want, wp, wc, first) in [
-            (10, Ev::Lost, &[20][..], "w(0,0,1)", &[80][..], 20, true),
+            (10, Ev::Lost, &[20][..], "ann(0)", &[80][..], 20, true),
             (100, Ev::Due, &[], "none", &[], 20, true),
-            (410, Ev::Told, &[], "w(610,0,0)", &[], 20, true),
-            (609, Ev::Due, &[], "w(610,0,0)", &[], 20, true),
+            (410, Ev::Told, &[], "sleep(610)", &[], 20, true),
+            (609, Ev::Due, &[], "sleep(610)", &[], 20, true),
             (610, Ev::Due, &[], "a(1,1)", &[], 20, true),
             (650, Ev::Attached, &[], "s(0)", &[], 20, false),
-            (900, Ev::Lost, &[80, 120], "w(0,1,1)", &[0, 80], 120, false),
-            (1200, Ev::Told, &[], "w(1400,0,0)", &[], 120, false),
+            (900, Ev::Lost, &[80, 120], "ann(1)", &[0, 80], 120, false),
+            (1200, Ev::Told, &[], "sleep(1400)", &[], 120, false),
             (1400, Ev::Due, &[], "a(0,1)", &[], 120, false),
             (1800, nf(), &[], lost, &[], 120, false),
         ] {
@@ -1761,8 +1761,8 @@ mod tests {
         }
         for (ms, ev, want) in [
             (10, Ev::Attached, "s(0)"),
-            (50, Ev::Lost, "w(0,1,1)"),
-            (150, Ev::Told, "w(350,0,0)"),
+            (50, Ev::Lost, "ann(1)"),
+            (150, Ev::Told, "sleep(350)"),
             (350, Ev::Due, "a(0,1)"),
             (400, Ev::Attached, "s(1)"),
             (500, Ev::Leave(0), "ok(0)"),

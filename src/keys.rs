@@ -64,18 +64,15 @@ pub fn home_dir() -> Result<PathBuf> {
 }
 
 pub fn expand_home(path: &Path) -> Result<PathBuf> {
-    let s = path.to_string_lossy();
-    if s == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = s.strip_prefix("~/") {
-        return Ok(home_dir()?.join(rest));
-    }
     if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        Ok(home_dir()?.join(path))
+        return Ok(path.to_path_buf());
     }
+    let rel = path.strip_prefix("~").unwrap_or(path);
+    Ok(if rel.as_os_str().is_empty() {
+        home_dir()?
+    } else {
+        home_dir()?.join(rel)
+    })
 }
 
 pub fn key_path(role: Role, explicit: Option<&Path>) -> Result<PathBuf> {

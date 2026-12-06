@@ -87,11 +87,9 @@ pub(crate) fn env_var(name: &str) -> Option<String> {
 
 /// Valid single path component (no slashes, no `.` or `..`, printable ASCII/UTF-8 without controls).
 pub fn is_safe_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+    (1..=64).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\') || c.is_control() || c.is_whitespace())
 }

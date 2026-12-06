@@ -18,8 +18,6 @@ const PROOF_LABEL: &[u8] = b"koh/21 client proof";
 
 /// What koh asks of QUIC on every endpoint it binds but `koh connect`'s: a connection that
 /// waits long (`waiting`: a server's) may be silent for 30 s, any other for 15.
-/// (Public for a test that binds an endpoint of its own, on a link of its own: it is then
-/// koh's in all but its transport.)
 pub fn transport_config(waiting: bool) -> QuicTransportConfig {
     let (idle_ms, keepalive) = if waiting { (30_000, 5) } else { (15_000, 2) };
     transport(QuicTransportConfig::builder(), idle_ms, keepalive)

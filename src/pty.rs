@@ -202,6 +202,7 @@ impl<R: Reads> Output<R> {
         }
     }
 
+    /// Whether the pty's slave still has unread input waiting for the program (or any poll event).
     pub(crate) fn has_unread(&self) -> bool {
         self.slave.as_ref().is_some_and(|slave| {
             fuxix::wait([(Some(slave.as_fd()), fuxix::POLLIN)], 0).is_ok_and(|[typed]| typed != 0)

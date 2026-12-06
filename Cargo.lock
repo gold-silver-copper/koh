@@ -745,7 +745,7 @@ dependencies = [
 [[package]]
 name = "fux"
 version = "0.47.1"
-source = "git+https://github.com/gold-silver-copper/fux?branch=fp%2Fsimplify-2#115841390e91a275c2672fc9fbe46611e57d743b"
+source = "git+https://github.com/gold-silver-copper/fux?branch=fp%2Fsimplify-2#1eb935b35efcaebaee0f3a01b6b65ecd38ceacc5"
 dependencies = [
  "fux-vt",
  "fuxix",
@@ -754,12 +754,12 @@ dependencies = [
 [[package]]
 name = "fux-vt"
 version = "0.23.0"
-source = "git+https://github.com/gold-silver-copper/fux?branch=fp%2Fsimplify-2#115841390e91a275c2672fc9fbe46611e57d743b"
+source = "git+https://github.com/gold-silver-copper/fux?branch=fp%2Fsimplify-2#1eb935b35efcaebaee0f3a01b6b65ecd38ceacc5"
 
 [[package]]
 name = "fuxix"
 version = "0.13.1"
-source = "git+https://github.com/gold-silver-copper/fux?branch=fp%2Fsimplify-2#115841390e91a275c2672fc9fbe46611e57d743b"
+source = "git+https://github.com/gold-silver-copper/fux?branch=fp%2Fsimplify-2#1eb935b35efcaebaee0f3a01b6b65ecd38ceacc5"
 
 [[package]]
 name = "generator"

@@ -411,7 +411,7 @@ fn new_key(tmp: &TempDir, name: &str) -> iroh::SecretKey {
 #[tokio::test]
 async fn connections_are_capped_before_auth_and_a_place_comes_back_when_one_ends() {
     let more = ServeOptions {
-        max_connections: 1,
+        max_connections: std::num::NonZeroU16::MIN,
         proof_timeout: Duration::from_secs(60),
         ..ServeOptions::default()
     };
@@ -481,7 +481,7 @@ fn a_command_that_fails_gives_its_place_back_at_once() {
 #[tokio::test]
 async fn a_connection_s_place_comes_back_when_its_requests_have_ended() {
     let more = ServeOptions {
-        max_connections: 1,
+        max_connections: std::num::NonZeroU16::MIN,
         ..ServeOptions::default()
     };
     let door = Door::open("place-requests", more).await;
@@ -535,7 +535,7 @@ fn a_fifo_where_the_list_of_clients_is_holds_no_server() {
 #[tokio::test]
 async fn a_handshake_that_never_finishes_gives_its_place_back_at_the_deadline() {
     let more = ServeOptions {
-        max_connections: 1,
+        max_connections: std::num::NonZeroU16::MIN,
         proof_timeout: Duration::from_secs(2),
         ..ServeOptions::default()
     };

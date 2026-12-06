@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use koh::client::{Client, ConnectOptions, DialOptions};
 use koh::keys::{Role, load_or_create_key, parse_endpoint_id, parse_relay_url, reset_key};
 use koh::proto::{MAX_CTRL, Request, SessionInfo, recv_msg};
-use koh::server::{ServeOptions, cap, run_serve};
+use koh::server::{ServeOptions, run_serve};
 use koh::{Exit, KohError, Result};
 
 const HELP: &str = include_str!("help.txt");
@@ -17,41 +17,30 @@ const HELP: &str = include_str!("help.txt");
 const RECIPES: &str = include_str!("help-agents.txt");
 
 fn main() -> ExitCode {
-    let words = std::env::args_os().skip(1);
-    let Ok(args) = words
-        .map(std::ffi::OsString::into_string)
-        .collect::<std::result::Result<Vec<String>, _>>()
-    else {
-        let err = KohError::usage("arguments must be valid UTF-8");
-        report_err(&err);
-        return ExitCode::from(err.code.0);
-    };
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            let err = KohError::internal(format!("tokio runtime: {e}"));
-            report_err(&err);
-            return ExitCode::from(err.code.0);
-        }
-    };
-    let done = rt.block_on(run(args));
-    // What `run` waited for is done; what it left (a blocking write to a terminal or pipe that
-    // takes nothing, a blocked read of stdin) would hold koh's exit for good if waited for.
-    rt.shutdown_background();
-    match done {
+    match run_main() {
         Ok(code) => ExitCode::from(code.0),
         Err(err) => {
-            report_err(&err);
+            let _ = writeln!(std::io::stderr(), "koh: {}", err.message);
             ExitCode::from(err.code.0)
         }
     }
 }
 
-fn report_err(err: &KohError) {
-    let _ = writeln!(std::io::stderr(), "koh: {}", err.message);
+fn run_main() -> Result<Exit> {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| KohError::usage("arguments must be valid UTF-8"))?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| KohError::internal(format!("tokio runtime: {e}")))?;
+    let done = rt.block_on(run(args));
+    // What `run` waited for is done; what it left (a blocking write to a terminal or pipe that
+    // takes nothing, a blocked read of stdin) would hold koh's exit for good if waited for.
+    rt.shutdown_background();
+    done
 }
 
 /// The value of `flag`, the next word.
@@ -66,22 +55,20 @@ fn direct(value: &str) -> Result<SocketAddr> {
 }
 
 async fn run(args: Vec<String>) -> Result<Exit> {
-    let Some(cmd) = args.first().map(String::as_str) else {
+    let Some((cmd, rest)) = args.split_first() else {
         let _ = std::io::stdout().write_all(HELP.as_bytes());
         return Ok(Exit::OK);
     };
-    if matches!(cmd, "-h" | "--help" | "help" | "help-agents") {
-        let recipes = if cmd == "help-agents" { RECIPES } else { "" };
-        let _ = std::io::stdout().write_all([HELP, recipes].concat().as_bytes());
-        return Ok(Exit::OK);
-    }
-    if matches!(cmd, "-V" | "--version" | "version") {
-        let _ = writeln!(std::io::stdout(), "koh {}", env!("CARGO_PKG_VERSION"));
-        return Ok(Exit::OK);
-    }
-
-    let rest = args.get(1..).unwrap_or_default();
-    match cmd {
+    match cmd.as_str() {
+        "-h" | "--help" | "help" | "help-agents" => {
+            let recipes = if cmd == "help-agents" { RECIPES } else { "" };
+            let _ = std::io::stdout().write_all([HELP, recipes].concat().as_bytes());
+            Ok(Exit::OK)
+        }
+        "-V" | "--version" | "version" => {
+            let _ = writeln!(std::io::stdout(), "koh {}", env!("CARGO_PKG_VERSION"));
+            Ok(Exit::OK)
+        }
         "id" => cmd_id(rest),
         "key" => cmd_key(rest),
         "serve" => cmd_serve(rest).await,
@@ -142,7 +129,9 @@ async fn cmd_serve(args: &[String]) -> Result<Exit> {
             "--no-relay" => opts.disable_relay = true,
             // (A value that is no number is out of the range too, and is told the same.)
             "--max-connections" => {
-                opts.max_connections = cap(a, value(&mut words, a)?.parse().unwrap_or(0))?;
+                opts.max_connections = value(&mut words, a)?
+                    .parse()
+                    .map_err(|_| KohError::usage(format!("{a} takes a number from 1 to 65535")))?;
             }
             _ => return Err(KohError::usage(format!("unexpected serve flag {a:?}"))),
         }

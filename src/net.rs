@@ -144,10 +144,7 @@ fn proof_payload(conn: &Connection) -> Result<Vec<u8>> {
     let mut exported = [0u8; 32];
     conn.export_keying_material(&mut exported, PROOF_LABEL, &[])
         .map_err(|e| KohError::internal(format!("export keying material: {e:?}")))?;
-    let mut msg = Vec::with_capacity(PROOF_LABEL.len() + exported.len());
-    msg.extend_from_slice(PROOF_LABEL);
-    msg.extend_from_slice(&exported);
-    Ok(msg)
+    Ok([PROOF_LABEL, &exported].concat())
 }
 
 /// Opens an authenticated bidirectional stream: writes TLS-bound `KeyProof` first.

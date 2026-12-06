@@ -158,12 +158,8 @@ impl Client {
         let bytes = encode(req, MAX_CTRL).map_err(|e| KohError::usage(e.message))?;
         let (send, mut recv) = open_authed_stream(&self.conn, &self.secret).await?;
         // (A request let go of before its answer is reset: an exec's command takes no end of input.)
-        let mut sending = Unfinished(Some(send));
-        let send = sending
-            .0
-            .as_mut()
-            .ok_or_else(|| KohError::failed("no stream"))?;
-        send_framed(send, &bytes)
+        let mut sending = Unfinished(None);
+        send_framed(sending.0.insert(send), &bytes)
             .await
             .map_err(|e| close_error(&self.conn).unwrap_or(e))?;
         let reply: Reply = recv_msg(&mut recv, MAX_CTRL)
@@ -1315,7 +1311,7 @@ mod tests {
                 assert!(
                     xs == 1 << 20 && all.ends_with(&format!("y{}", reset(&pushed))),
                     "{xs} {:?}",
-                    &all[all.len() - 200..]
+                    all.get(all.floor_char_boundary(all.len().saturating_sub(200))..)
                 );
             }
         }

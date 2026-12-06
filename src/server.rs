@@ -3,6 +3,7 @@
 
 use std::io::Write as _;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -39,7 +40,7 @@ pub struct ServeOptions {
     pub quiet: bool,
     /// Most connections held at once, each counted from when the server takes it up, before it
     /// proves a key.
-    pub max_connections: usize,
+    pub max_connections: NonZeroU16,
     /// How long a connection has, from when the server takes it up, to finish its handshake and
     /// prove a key the server allows before it is closed.
     pub proof_timeout: Duration,
@@ -57,19 +58,8 @@ const LEFT_WAIT: Duration = Duration::from_secs(5);
 /// How long an `exec` command whose client left has after SIGHUP before its group gets SIGKILL.
 const HANGUP_WAIT: Duration = Duration::from_secs(2);
 
-/// The CLI's default for `--max-connections`.
-const DEFAULT_MAX_CONNECTIONS: usize = 64;
-
-/// `n` as a cap that `flag` may set: from 1 to 65535.
-pub fn cap(flag: &str, n: usize) -> Result<usize> {
-    if (1..=65_535).contains(&n) {
-        Ok(n)
-    } else {
-        Err(KohError::usage(format!(
-            "{flag} takes a number from 1 to 65535"
-        )))
-    }
-}
+/// The CLI's default for `--max-connections` (64).
+const DEFAULT_MAX_CONNECTIONS: NonZeroU16 = NonZeroU16::MIN.saturating_add(63);
 
 impl Default for ServeOptions {
     fn default() -> Self {
@@ -131,7 +121,7 @@ impl Drop for RunningServer {
 
 /// Starts a server in-process (used by both `koh serve` CLI and loopback integration tests).
 pub async fn start_server(opts: ServeOptions) -> Result<RunningServer> {
-    let max_connections = cap("--max-connections", opts.max_connections)?;
+    let max_connections = usize::from(opts.max_connections.get());
     let secret = load_or_create_key(Role::Server, opts.key_file.as_deref())?;
     let serving = hold_for_serving(opts.key_file.as_deref())?;
     let endpoint_id = secret.public();

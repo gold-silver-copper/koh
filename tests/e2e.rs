@@ -249,7 +249,7 @@ impl InTerminal {
 
     /// Types into the terminal, all of it: a pty takes only so much at once (a kilobyte on
     /// macOS), and the rest when koh has read.
-    fn types(&mut self, keys: &[u8]) {
+    fn types(&self, keys: &[u8]) {
         let (mut typed, deadline) = (0, Instant::now() + Duration::from_secs(20));
         while typed < keys.len() {
             assert!(
@@ -411,7 +411,7 @@ fn new_key(tmp: &TempDir, name: &str) -> iroh::SecretKey {
 #[tokio::test]
 async fn connections_are_capped_before_auth_and_a_place_comes_back_when_one_ends() {
     let more = ServeOptions {
-        max_connections: 1,
+        max_connections: std::num::NonZeroU16::MIN,
         proof_timeout: Duration::from_secs(60),
         ..ServeOptions::default()
     };
@@ -481,7 +481,7 @@ fn a_command_that_fails_gives_its_place_back_at_once() {
 #[tokio::test]
 async fn a_connection_s_place_comes_back_when_its_requests_have_ended() {
     let more = ServeOptions {
-        max_connections: 1,
+        max_connections: std::num::NonZeroU16::MIN,
         ..ServeOptions::default()
     };
     let door = Door::open("place-requests", more).await;
@@ -535,7 +535,7 @@ fn a_fifo_where_the_list_of_clients_is_holds_no_server() {
 #[tokio::test]
 async fn a_handshake_that_never_finishes_gives_its_place_back_at_the_deadline() {
     let more = ServeOptions {
-        max_connections: 1,
+        max_connections: std::num::NonZeroU16::MIN,
         proof_timeout: Duration::from_secs(2),
         ..ServeOptions::default()
     };
@@ -618,7 +618,7 @@ impl Served {
     }
 
     /// What follows `label` on a line the server says as it starts, twenty seconds at most.
-    fn says(&mut self, label: &str) -> String {
+    fn says(&self, label: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut all = String::new();
         loop {
@@ -754,7 +754,7 @@ impl Host {
             .env("KOH_CONFIG_DIR", self.tmp.0.join("srv_cfg"))
             .env("XDG_RUNTIME_DIR", self.tmp.0.join("run"))
             .env("HOME", self.tmp.0.join("home"));
-        let mut served = Served::spawn(&mut serve);
+        let served = Served::spawn(&mut serve);
         self.id = served.says("koh server id:");
         let bound: SocketAddr = served.says("listening:").parse().unwrap();
         self.port = bound.port();
@@ -901,7 +901,7 @@ fn koh_connect_runs_its_program_again_when_the_link_comes_back() {
     tty.types(b"echo \"up$0\"\n");
     tty.until("the login shell runs", |tty| tty.drew(0, b"up-sh"));
     let mut named = host.session("again");
-    let (_shell, _) = shell_of(&mut named, &host.tmp.0.join("again.pid"));
+    let (_shell, _) = shell_of(&named, &host.tmp.0.join("again.pid"));
     // Each line typed, in hex: what a program run anew is sent of the keys typed while down.
     let mut hex = host.attach(&sh(
         "echo ready; while IFS= read -r l; do printf %s \"$l\" | od -An -tx1; done",
@@ -953,7 +953,7 @@ fn koh_connect_runs_its_program_again_when_the_link_comes_back() {
 
 /// Types into a session's shell that it writes its pid to `file`: the shell is killed when the
 /// guard goes, however the test ends (and its session with it).
-fn shell_of(tty: &mut InTerminal, file: &Path) -> (KillPid, String) {
+fn shell_of(tty: &InTerminal, file: &Path) -> (KillPid, String) {
     tty.types(format!("echo $$ > '{}'\n", file.display()).as_bytes());
     let shell = KillPid::new(file.to_path_buf());
     let pid = shell.pid();
@@ -967,7 +967,7 @@ fn a_session_outlives_its_client_and_koh_serve_and_ends_with_its_program() {
     fs::create_dir(&start).unwrap();
     let in_start = ["-C", start.to_str().unwrap()];
     let mut first = host.session_with("work", &in_start);
-    let (mut shell, pid) = shell_of(&mut first, &host.tmp.0.join("shell.pid"));
+    let (mut shell, pid) = shell_of(&first, &host.tmp.0.join("shell.pid"));
     first.types(b"echo first-''drawn\n");
     first.until("the shell runs", |tty| tty.drew(0, b"first-drawn"));
     // Its client killed, the session lives on: a new client is shown its screen as it is, and
@@ -1015,7 +1015,7 @@ fn state(prefed: &[u8], drawn: &[u8]) -> String {
     term.feed(prefed);
     term.feed(drawn);
     let shown = term.shown();
-    let rows = fux_vt::files::render(&term, shown.is_alt()).map(|files| files.styled);
+    let rows = fux_vt::files::render(&term, shown.which()).map(|files| files.styled);
     let (cursor, modes) = (shown.cursor(), fux_vt::files::modes(&term));
     let at = (cursor.row(), cursor.col(), shown.cursor_shown());
     format!("alt {} at {at:?}; {modes}\n{rows:?}", shown.is_alt())
@@ -1118,12 +1118,12 @@ fn fed(bytes: &[u8]) -> fux_vt::Term {
 /// region, the character set in use and autowrap. (Read by asking it: the flags are popped and the titles
 /// brought back, to be read.)
 fn users(mut term: fux_vt::Term) -> String {
-    let main = fux_vt::files::render(&term, false).map(|files| files.styled);
+    let main = fux_vt::files::render(&term, fux_vt::Which::Main).map(|files| files.styled);
     let history = term.take(0).history;
     let (margins, wrap) = (term.margins(), term.shown().autowrap());
     // (The character set in use: what a `q` printed is.)
     term.feed(b"\x1b[Hq");
-    let shown = fux_vt::files::render(&term, false).map(|files| files.screen);
+    let shown = fux_vt::files::render(&term, fux_vt::Which::Main).map(|files| files.screen);
     let charset = shown.unwrap_or_default().chars().next();
     let colours: Vec<_> = (0..=255).map(|n| term.palette(n)).collect();
     let colours = (colours, term.foreground(), term.background());
@@ -1183,7 +1183,7 @@ fn what_is_the_users_of_a_terminal_is_as_it_was_after_a_session_whatever_its_pro
     let shown = |tty: &InTerminal| {
         let mut shown = fresh();
         shown.feed(&tty.drawn);
-        let text = fux_vt::files::render(&shown, true).map(|files| files.screen);
+        let text = fux_vt::files::render(&shown, fux_vt::Which::Alt).map(|files| files.screen);
         let keys = shown.shown().modes().keys;
         shown.shown().is_alt() && keys == 3 && text.is_some_and(|text| text.contains("ready"))
     };
@@ -1266,7 +1266,7 @@ fn a_session_that_ends_takes_away_its_own_socket_and_no_other() {
     });
     // Meanwhile a session of that name starts anew; and then the old one ends.
     let mut tty = host.session("own");
-    let (_shell, _) = shell_of(&mut tty, &host.tmp.0.join("new.pid"));
+    let (_shell, _) = shell_of(&tty, &host.tmp.0.join("new.pid"));
     stalled
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
@@ -1333,7 +1333,7 @@ fn a_client_that_takes_nothing_as_the_program_ends_is_sent_its_last_screen_and_c
         }
         rest = after;
     }
-    let screen = fux_vt::files::render(&term, false).map(|files| files.screen);
+    let screen = fux_vt::files::render(&term, fux_vt::Which::Main).map(|files| files.screen);
     let screen = screen.unwrap_or_default();
     assert!(
         code == Some(3) && screen.starts_with("the-last-screen"),
@@ -1400,7 +1400,8 @@ fn terminals_of_other_sizes_each_show_the_part_of_the_screen_they_have_room_for(
                 tty.until("drawing", |_| true);
                 term.feed(&tty.drawn[*fed..]);
                 *fed = tty.drawn.len();
-                let screen = fux_vt::files::render(term, true).map(|files| files.screen);
+                let screen =
+                    fux_vt::files::render(term, fux_vt::Which::Alt).map(|files| files.screen);
                 let lines = screen.unwrap_or_default();
                 shown.push(
                     lines
@@ -1725,8 +1726,8 @@ fn only_a_session_that_was_there_is_said_to_have_ended_while_there_was_no_link()
     fs::set_permissions(&prog, PermissionsExt::from_mode(0o755)).unwrap();
     let mut plain = host.attach(&[prog.to_str().unwrap().into()]);
     plain.until("it runs", |t| t.drew(0, b"READY"));
-    let mut named = host.session("gone");
-    let (shell, _) = shell_of(&mut named, &host.tmp.0.join("gone.pid"));
+    let named = host.session("gone");
+    let (shell, _) = shell_of(&named, &host.tmp.0.join("gone.pid"));
     // And a session of that program first asked for while one that never answers holds its
     // name: its first attach loses its link, and when it is back its program is not found.
     let dir = host.tmp.0.join("run/koh/sessions");

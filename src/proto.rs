@@ -142,11 +142,13 @@ pub struct ViewSize {
 }
 
 impl ViewSize {
-    /// As a pty takes it: a size fux would refuse is the nearest it takes (1 to 500 each way).
+    /// As a pty takes it: a size fux would refuse is the nearest it takes (1 to `SIZE_MAX` each way).
     pub fn tty(self) -> fuxix::Winsize {
+        const MAX: u16 = 500;
+        const _: () = assert!(MAX as usize == fux_vt::SIZE_MAX);
         fuxix::Winsize {
-            cols: self.cols.clamp(1, 500),
-            rows: self.rows.clamp(1, 500),
+            cols: self.cols.clamp(1, MAX),
+            rows: self.rows.clamp(1, MAX),
             xpixel: self.xpixel,
             ypixel: self.ypixel,
         }

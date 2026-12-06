@@ -42,6 +42,13 @@ pub struct PeerEntry {
     pub route: Option<Route>,
 }
 
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Default config directory (`$KOH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/koh`, else `$HOME/.config/koh`).
 pub fn config_dir(key_file: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = key_file {
@@ -51,25 +58,13 @@ pub fn config_dir(key_file: Option<&Path>) -> Result<PathBuf> {
             .map(Path::to_path_buf)
             .ok_or_else(|| KohError::usage("invalid --key-file path"));
     }
-    if let Ok(dir) = std::env::var("KOH_CONFIG_DIR")
-        && !dir.is_empty()
-    {
-        return Ok(PathBuf::from(dir));
-    }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("koh"));
-    }
-    Ok(home_dir()?.join(".config").join("koh"))
+    env_path("KOH_CONFIG_DIR")
+        .or_else(|| env_path("XDG_CONFIG_HOME").map(|d| d.join("koh")))
+        .map_or_else(|| Ok(home_dir()?.join(".config").join("koh")), Ok)
 }
 
 pub fn home_dir() -> Result<PathBuf> {
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| KohError::failed("HOME is not set"))
+    env_path("HOME").ok_or_else(|| KohError::failed("HOME is not set"))
 }
 
 pub fn expand_home(path: &Path) -> Result<PathBuf> {
@@ -235,34 +230,28 @@ fn read_list(key_file: Option<&Path>, name: &str) -> Result<String> {
     }
 }
 
+fn list_lines(text: &str) -> impl Iterator<Item = (usize, &str, &str)> {
+    text.lines().enumerate().filter_map(|(i, line)| {
+        let rest = line.trim();
+        (!rest.is_empty() && !rest.starts_with('#')).then_some((i + 1, line, rest))
+    })
+}
+
 /// Loads saved `servers` list beside `client.key`.
 pub fn load_servers(key_file: Option<&Path>) -> Result<Vec<PeerEntry>> {
     let text = read_list(key_file, "servers")?;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let (Some(name), Some(id_str)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let Ok(id) = id_str.parse::<EndpointId>() else {
-            continue;
-        };
-        let route = parts.next().and_then(|w| match w.split_once('=') {
-            Some(("direct", addr)) => addr.parse().ok().map(Route::Direct),
-            Some(("relay", url)) => url.parse().ok().map(Route::Relay),
-            _ => None,
-        });
-        out.push(PeerEntry {
-            name: name.to_string(),
-            id,
-            route,
-        });
-    }
-    Ok(out)
+    Ok(list_lines(&text)
+        .filter_map(|(_, _, rest)| {
+            let mut parts = rest.split_whitespace();
+            let (name, id) = (parts.next()?.to_string(), parts.next()?.parse().ok()?);
+            let route = parts.next().and_then(|w| match w.split_once('=') {
+                Some(("direct", addr)) => addr.parse().ok().map(Route::Direct),
+                Some(("relay", url)) => url.parse().ok().map(Route::Relay),
+                _ => None,
+            });
+            Some(PeerEntry { name, id, route })
+        })
+        .collect())
 }
 
 /// Loads allowed `clients` list beside `server.key`, calling `on_skipped(line_number, line)` for
@@ -272,26 +261,22 @@ pub fn load_clients(
     mut on_skipped: impl FnMut(usize, &str),
 ) -> Result<Vec<PeerEntry>> {
     let text = read_list(key_file, "clients")?;
-    let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let rest = line.trim_start();
-        if rest.is_empty() || rest.starts_with('#') {
-            continue;
-        }
-        let mut w = rest.split_whitespace();
-        let (Some(name), Some(Ok(id)), None) =
-            (w.next(), w.next().map(str::parse::<EndpointId>), w.next())
-        else {
-            on_skipped(i + 1, line);
-            continue;
-        };
-        out.push(PeerEntry {
-            name: name.to_string(),
-            id,
-            route: None,
-        });
-    }
-    Ok(out)
+    Ok(list_lines(&text)
+        .filter_map(|(lineno, line, rest)| {
+            let mut w = rest.split_whitespace();
+            let (Some(name), Some(Ok(id)), None) =
+                (w.next(), w.next().map(str::parse::<EndpointId>), w.next())
+            else {
+                on_skipped(lineno, line);
+                return None;
+            };
+            Some(PeerEntry {
+                name: name.to_string(),
+                id,
+                route: None,
+            })
+        })
+        .collect())
 }
 
 /// Resolves a server target (`<saved-name>` or raw `<endpoint-id>`) and merges CLI route overrides.

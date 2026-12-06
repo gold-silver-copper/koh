@@ -1134,7 +1134,7 @@ impl Keys {
             // (A key let go, Ctrl by itself, the mouse and the window's focus are the program's
             // to hear of, and no key that follows another: behind a Ctrl-] that waits they
             // wait too, for a key let go before it went down is none to a viewer.)
-            if !down || name.starts_with("mouse:") || name.starts_with("focus:") {
+            if !down {
                 let room = |held: &&mut Vec<u8>| held.len() + key.len() <= 4096;
                 match self.prefix.as_mut().filter(room) {
                     Some(held) => held.extend_from_slice(key),

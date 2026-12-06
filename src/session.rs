@@ -63,10 +63,10 @@ fn failed(path: &Path, e: std::io::Error) -> KohError {
 /// else `koh-UID` in the temporary folder. A folder that is another user's, or that others can
 /// enter (or, for `STATE`, write to), is refused.
 fn dir() -> Result<PathBuf> {
-    let state = match std::env::var("XDG_RUNTIME_DIR") {
-        Ok(dir) if !dir.is_empty() => PathBuf::from(dir).join("koh"),
-        _ => std::env::temp_dir().join(format!("koh-{}", fuxix::uid())),
-    };
+    let state = crate::env_var("XDG_RUNTIME_DIR").map_or_else(
+        || std::env::temp_dir().join(format!("koh-{}", fuxix::uid())),
+        |d| PathBuf::from(d).join("koh"),
+    );
     let dir = state.join("sessions");
     let made = DirBuilder::new().mode(0o700).recursive(true).create(&dir);
     made.map_err(|e| failed(&dir, e))?;

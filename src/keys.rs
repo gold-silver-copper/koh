@@ -42,13 +42,6 @@ pub struct PeerEntry {
     pub route: Option<Route>,
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var(name)
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
 /// Default config directory (`$KOH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/koh`, else `$HOME/.config/koh`).
 pub fn config_dir(key_file: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = key_file {
@@ -58,13 +51,16 @@ pub fn config_dir(key_file: Option<&Path>) -> Result<PathBuf> {
             .map(Path::to_path_buf)
             .ok_or_else(|| KohError::usage("invalid --key-file path"));
     }
-    env_path("KOH_CONFIG_DIR")
-        .or_else(|| env_path("XDG_CONFIG_HOME").map(|d| d.join("koh")))
+    crate::env_var("KOH_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| crate::env_var("XDG_CONFIG_HOME").map(|d| PathBuf::from(d).join("koh")))
         .map_or_else(|| Ok(home_dir()?.join(".config").join("koh")), Ok)
 }
 
 pub fn home_dir() -> Result<PathBuf> {
-    env_path("HOME").ok_or_else(|| KohError::failed("HOME is not set"))
+    crate::env_var("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| KohError::failed("HOME is not set"))
 }
 
 pub fn expand_home(path: &Path) -> Result<PathBuf> {

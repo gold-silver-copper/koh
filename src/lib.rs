@@ -81,6 +81,10 @@ pub(crate) fn after(from: tokio::time::Instant, long: std::time::Duration) -> to
     from.checked_add(long.min(NEVER)).unwrap_or(from)
 }
 
+pub(crate) fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
 /// Valid single path component (no slashes, no `.` or `..`, printable ASCII/UTF-8 without controls).
 pub fn is_safe_name(name: &str) -> bool {
     !name.is_empty()

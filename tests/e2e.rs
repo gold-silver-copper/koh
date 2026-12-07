@@ -696,6 +696,38 @@ fn signal(pid: &str, signal: &str) {
     let _ = Command::new("kill").args([signal, pid]).status();
 }
 
+/// All direct child pids of `ppid`.
+fn children_of(ppid: i32) -> Vec<i32> {
+    let Ok(out) = Command::new("ps").args(["-e", "-o", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid: i32 = fields.next()?.parse().ok()?;
+            let parent: i32 = fields.next()?.parse().ok()?;
+            (parent == ppid && pid > 1).then_some(pid)
+        })
+        .collect()
+}
+
+/// Whether `pid` is still a live `koh hold` process (guards against killing an unrelated reused pid).
+fn is_koh_hold(pid: i32) -> bool {
+    let Ok(out) = Command::new("ps")
+        .args(["-o", "stat=,args=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    let line = String::from_utf8_lossy(&out.stdout);
+    let mut parts = line.split_whitespace();
+    let Some(stat) = parts.next() else {
+        return false;
+    };
+    !stat.starts_with('Z') && parts.any(|word| word == "hold")
+}
+
 /// A real `koh serve`, its configuration in the test's folder, and two keys it allows: a
 /// client's (`cli_cfg`) and the relay's (`tap_cfg`).
 struct Host {
@@ -703,9 +735,34 @@ struct Host {
     /// The `koh` that serves.
     exe: PathBuf,
     served: Option<Served>,
+    /// `koh hold` pids spawned by this host's servers (recorded before each server stops so they
+    /// are still found after reparenting to PID 1).
+    holds: std::collections::BTreeSet<i32>,
     port: u16,
     extra: Vec<String>,
     id: String,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // Record any `koh hold` children while the current `koh serve` is still their parent,
+        // then stop `koh serve` so no new `koh hold` can be spawned while we tear them down.
+        self.record_holds();
+        self.served.take();
+        for hold in std::mem::take(&mut self.holds) {
+            if !is_koh_hold(hold) {
+                continue;
+            }
+            // Find the PTY child before killing `koh hold` so it is not reparented to PID 1 first.
+            let children = children_of(hold);
+            let _ = fuxix::signal_to(-hold, 9);
+            let _ = fuxix::signal_to(hold, 9);
+            for child in children {
+                let _ = fuxix::signal_to(-child, 9);
+                let _ = fuxix::signal_to(child, 9);
+            }
+        }
+    }
 }
 
 impl Host {
@@ -718,12 +775,21 @@ impl Host {
             tmp,
             exe: env!("CARGO_BIN_EXE_koh").into(),
             served: None,
+            holds: std::collections::BTreeSet::new(),
             port: 0,
             extra: extra.iter().map(|arg| arg.to_string()).collect(),
             id: String::new(),
         };
         host.serve();
         host
+    }
+
+    fn record_holds(&mut self) {
+        if let Some(served) = &self.served
+            && let Ok(pid) = i32::try_from(served.server.id())
+        {
+            self.holds.extend(children_of(pid));
+        }
     }
 
     fn key(&self, who: &str) -> iroh::SecretKey {
@@ -762,6 +828,7 @@ impl Host {
     }
 
     fn stop_by(&mut self, how: &str) {
+        self.record_holds();
         let mut served = self.served.take().unwrap();
         signal(&served.server.id().to_string(), how);
         wait_child(&mut served.server, 15, "koh serve stop");
@@ -1212,6 +1279,35 @@ fn what_is_the_users_of_a_terminal_is_as_it_was_after_a_session_whatever_its_pro
     ] {
         assert!(!drawn.contains(never), "{never:?} in {drawn:?}");
     }
+    // End the session cleanly so `head -c 1` and `koh hold users` do not outlive the test.
+    let mut end = host.session("users");
+    end.types(b"\n");
+    assert_eq!(end.ends(), Some(0));
+}
+
+#[test]
+fn dropping_a_test_host_ends_any_sessions_it_left_behind() {
+    let mut host = Host::start("sess-drop", &[]);
+    let pid = host.tmp.0.join("child.pid");
+    let script = "echo $$ > \"$0\"; head -c 1 >/dev/null";
+    let mut tty = host.session_with("orphan", &["--", "sh", "-c", script, pid.to_str().unwrap()]);
+    until("the session's program wrote its pid", || {
+        fs::read_to_string(&pid).is_ok_and(|s| !s.trim().is_empty())
+    });
+    let child = fs::read_to_string(&pid).unwrap().trim().to_string();
+    let hold = parent_of(&child);
+    assert!(pid_running(&hold) && pid_running(&child));
+    tty.types(b"\x1d.");
+    assert_eq!(tty.ends(), Some(0));
+    // Also survive a server restart (reparenting `koh hold` to PID 1) before `Host` drops.
+    host.stop_by("-TERM");
+    host.serve();
+    assert!(pid_running(&hold) && pid_running(&child));
+    drop(host);
+    until("koh hold is gone after Host::drop", || !pid_running(&hold));
+    until("the session's program is gone after Host::drop", || {
+        !pid_running(&child)
+    });
 }
 
 /// A session's socket's first word, as `koh serve` says it (`Hello::Frames`, 4, of 80 by 24; 1 is

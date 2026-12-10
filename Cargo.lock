@@ -754,9 +754,9 @@ dependencies = [
 
 [[package]]
 name = "fux"
-version = "0.48.0"
+version = "0.49.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80031a7a20e6e833d1a3177bd0020a3de27d840d56708e26ca826a4637e4bd0d"
+checksum = "5d0042b32113778613b959d817fed4bd1d2f0f52bba6d2b09f9ec3c6d2bd5436"
 dependencies = [
  "fux-vt",
  "fuxix",
@@ -764,15 +764,15 @@ dependencies = [
 
 [[package]]
 name = "fux-vt"
-version = "0.24.0"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985b71ed053912fc391dc1d3501ddaf38f690540767319aeb8bcf79cc4269c7e"
+checksum = "0b5265f04b21893c5d65c54d2565fd1f0b693483e5529ea5057a7c1b01884f40"
 
 [[package]]
 name = "fuxix"
-version = "0.13.2"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eae31647c05b76cf431c34b1bceda39a755a781cd67ab486dd87cf2b8abd1743"
+checksum = "44d173e8096dd0c01f83d6896a312aac06a235d71e1e2b94d937eb9d95903146"
 
 [[package]]
 name = "generator"
